@@ -10,7 +10,7 @@ import pytest
 
 import streams
 from ensemble_experiment import config
-from ensemble_experiment.runs import run_specs
+from ensemble_experiment.pipeline import run_specs
 
 
 # ===========================================================================
@@ -31,7 +31,7 @@ def plan(generator, mode, seed, **overrides):
 def test_recurring_plan_concepts_recur(gen):
     p = plan(gen, "RECURRING", 201)
     fns = p["functions"]
-    assert len(set(p["concepts"])) == config.RECURRING_N_CONCEPTS
+    assert len(set(p["concepts"])) == SIZES["n_concepts"]
     assert set(fns) <= set(p["concepts"])
     assert all(fns[i] != fns[i + 1] for i in range(len(fns) - 1))
     assert all(f in streams.FUNCTIONS[gen] for f in fns)
@@ -104,7 +104,7 @@ def test_pure_modes_ignore_n_concepts():
 
 
 def test_run_specs_grid_and_seed_disjointness():
-    from drift_ensemble import config as base
+    from drift_experiment import config as base
 
     specs = run_specs(methods=["single_x", "ens_raw_resetall"])
     assert len(specs) == (len(config.GENERATORS) * len(config.MODES)
@@ -115,7 +115,7 @@ def test_run_specs_grid_and_seed_disjointness():
 
 
 def test_matching_windows_do_not_overlap_on_experiment_streams():
-    from drift_ensemble.stats import match_alarms
+    from drift_experiment.stats import match_alarms
 
     for mode in config.MODES:
         p = plan("SEA", mode, 201)
@@ -132,74 +132,18 @@ def _params():
     """A fixed selected_params.json-style dict (capymoa defaults), so
     these tests don't depend on a tuning run. HDDMWeighted is in both
     clusters, as the TF2 rule allows."""
-    from drift_ensemble import config as base
-
-    out = {c: {n: dict(base.DEFAULT_PARAMS[n]) for n in base.DETECTOR_ORDER}
-           for c in base.PURE_MODES}
+    defaults = {
+        "SEED": {"delta": 0.05, "epsilon_prime": 0.01, "block_size": 32,
+                 "alpha": 0.8},
+        "HDDMWeighted": {"drift_confidence": 0.001, "lambda_": 0.05,
+                         "test_type": "Two-sided"},
+        "RDDM": {"min_n_instances": 129, "drift_level": 2.258},
+    }
+    out = {c: {n: dict(p) for n, p in defaults.items()}
+           for c in ("ABRUPT", "GRADUAL")}
     out["clusters"] = {"ABRUPT": ["HDDMWeighted", "RDDM"],
                        "GRADUAL": ["SEED", "HDDMWeighted"]}
     return out
-
-
-def _instances(n=600, seed=201):
-    from streams import make_stream
-
-    stream, _, _ = make_stream("Agrawal", "ABRUPT", seed, n_drifts=1,
-                               drift_every_n=n, gradual_width=100)
-    return stream.get_schema(), [stream.next_instance() for _ in range(n)]
-
-
-def _votes(tree, insts):
-    return [list(tree.getVotesForInstance(i.java_instance)) for i in insts]
-
-
-@pytest.mark.jvm
-def test_frozen_copy_is_independent():
-    from ensemble_experiment.models import EnsembleFactory
-
-    schema, insts = _instances()
-    ens = EnsembleFactory(schema, config.DDD, seed=1)()
-    for inst in insts[:300]:
-        ens.learn(inst, 1.0)
-    copy = ens.frozen_copy()
-    probe = insts[300:350]
-    before = [_votes(t, probe) for t in ens.trees]
-    assert [_votes(t, probe) for t in copy.trees] == before
-    for inst in insts[300:]:
-        copy.learn(inst, 1.0)
-    assert [_votes(t, probe) for t in ens.trees] == before
-    assert [_votes(t, probe) for t in copy.trees] != before
-
-
-@pytest.mark.jvm
-def test_trees_use_nb_adaptive_leaves_and_grace_period():
-    from ensemble_experiment.models import EnsembleFactory
-
-    schema, _ = _instances(10)
-    ens = EnsembleFactory(schema, config.DDD, seed=1)()
-    assert len(ens.trees) == config.DDD["n_learners"]
-    opts = {str(o.getName()): str(o.getValueAsCLIString())
-            for o in ens.trees[0].getOptions().getOptionArray()}
-    assert opts["leafprediction"] == "NBAdaptive"
-    assert opts["gracePeriod"] == str(config.DDD["grace_period"])
-
-
-@pytest.mark.jvm
-def test_ensemble_predicts_after_learning_and_is_reproducible():
-    from ensemble_experiment.models import EnsembleFactory
-
-    schema, insts = _instances(300)
-
-    def run():
-        ens = EnsembleFactory(schema, config.DDD, seed=7)()
-        assert ens.predict(insts[0]) is None  # nothing learned yet
-        for inst in insts[:200]:
-            ens.learn(inst, 1.0)
-        return [ens.predict(i) for i in insts[200:]]
-
-    preds = run()
-    assert all(p in (0, 1) for p in preds)
-    assert run() == preds
 
 
 # (not ens_raw_resetall: STEPD with capymoa's default params fires every
@@ -207,31 +151,31 @@ def test_ensemble_predicts_after_learning_and_is_reproducible():
 @pytest.mark.parametrize("method", ["single_HDDMWeighted_ABRUPT",
                                     "ens_cluster_sens"])
 @pytest.mark.jvm
-def test_signal_fires_and_resets(method):
-    from ensemble_experiment.models import make_signal
+def test_detector_fires_and_resets(method):
+    from drift_experiment.pipeline import build_method
 
-    sig = make_signal(method, _params())
+    det = build_method(method, _params())
     errs = [0] * 3000 + [1] * 1000
-    fired = [t for t, e in enumerate(errs) if sig.update(t, e)]
+    fired = [t for t, e in enumerate(errs) if det.update(t, e)]
     assert fired, "no alarm on a 0 -> 1 error jump"
     assert fired[0] >= 3000
-    assert sig.alarms == fired
-    sig.reset()  # must not raise; statistics wiped
-    assert not any(sig.update(4000 + t, 0) for t in range(200))
+    assert det.alarms == fired
+    det.reset()  # must not raise; statistics wiped
+    assert not any(det.update(4000 + t, 0) for t in range(200))
 
 
 @pytest.mark.jvm
-def test_smoke_run_writes_all_files(tmp_path):
-    from ensemble_experiment.runs import run_one
+def test_smoke_run_writes_all_files(tmp_path, monkeypatch):
+    from ensemble_experiment import pipeline
 
-    out = run_one("Agrawal", "RECURRING", 201, "ens_cluster_sens",
-                  selected_params=_params(),
-                  overrides={"n_drifts": 2, "drift_every_n": 1000,
-                             "gradual_width": 200},
-                  out_root=tmp_path, min_training_size=300, log_every=50)
-    for name in ("steps.csv", "episodes.csv", "correct.npy", "alarms.json",
-                 "meta.json"):
-        assert (out / name).exists(), name
+    monkeypatch.setattr(pipeline, "load_selected_params", _params)
+    spec = ("Agrawal", "RECURRING", 201, "ens_cluster_sens")
+    out = tmp_path / pipeline.run_one(
+        spec, overrides={"n_drifts": 2, "drift_every_n": 1000,
+                         "gradual_width": 200},
+        out_root=tmp_path, min_training_size=300)
+    assert {p.name for p in out.iterdir()} == {
+        "episodes.csv", "correct.npy", "alarms.json", "meta.json"}
     meta = json.loads((out / "meta.json").read_text())
     s = meta["summary"]
     assert 0.0 <= s["acc"] <= 1.0
@@ -240,20 +184,54 @@ def test_smoke_run_writes_all_files(tmp_path):
     assert meta["detector_params"] == _params()
     # re-run is skipped (resumable)
     mtime = (out / "meta.json").stat().st_mtime
-    run_one("Agrawal", "RECURRING", 201, "ens_cluster_sens",
-            overrides={"n_drifts": 2, "drift_every_n": 1000,
-                       "gradual_width": 200},
-            out_root=tmp_path, min_training_size=300, log_every=50)
+    pipeline.run_one(spec, overrides={"n_drifts": 2, "drift_every_n": 1000,
+                                  "gradual_width": 200},
+                 out_root=tmp_path, min_training_size=300)
     assert (out / "meta.json").stat().st_mtime == mtime
 
 
-def test_load_params_reads_selected_params(tmp_path, monkeypatch):
-    from ensemble_experiment import config, models
+def test_run_specs_default_is_roster_plus_baseline(monkeypatch):
+    from drift_experiment.pipeline import methods as roster
+    from ensemble_experiment import pipeline
 
-    path = tmp_path / "selected_params.json"
-    monkeypatch.setattr(config, "SELECTED_PARAMS_PATH", path)
-    with pytest.raises(FileNotFoundError, match="select"):
-        models.load_params()
-    path.write_text('{"ABRUPT": {}}')
-    assert models.load_params() == {"ABRUPT": {}}
+    monkeypatch.setattr(pipeline, "load_selected_params", _params)
+    methods = list(dict.fromkeys(s[3] for s in pipeline.run_specs()))
+    assert methods == roster(_params()) + ["ht_baseline"]
+    assert config.BASELINES == ["ht_baseline"]
+    assert config.STATS["method"] == "ens_raw_resetall"  # real data: DDD only
+
+
+@pytest.mark.jvm
+def test_baseline_run_is_one_tree_never_reset(tmp_path):
+    from ensemble_experiment.ddd import _tree_vote, new_tree
+    from ensemble_experiment.pipeline import run_one
+
+    ov = {"n_drifts": 2, "drift_every_n": 1000, "gradual_width": 200}
+    out = tmp_path / run_one(("Agrawal", "MIXED", 201, "ht_baseline"),
+                             overrides=ov, out_root=tmp_path,
+                             min_training_size=300)
+    assert {p.name for p in out.iterdir()} == {"correct.npy", "meta.json"}
+    correct = np.load(out / "correct.npy")
+    meta = json.loads((out / "meta.json").read_text())
+
+    # The same thing by hand: one tree, test-then-train, never reset.
+    plan = streams.plan_stream("Agrawal", "MIXED", 201,
+                               **{**config.STREAM_SIZES, **ov})
+    stream = streams.stream_from_plan(plan)
+    tree = new_tree(stream.get_schema(),
+                    grace_period=config.DDD["grace_period"],
+                    leaf_prediction=config.DDD["leaf_prediction"])
+    hand = []
+    for _ in range(plan["length"]):
+        inst = stream.next_instance()
+        hand.append(_tree_vote(tree, inst.java_instance)
+                    == int(inst.y_index))
+        tree.trainOnInstance(inst.java_instance)
+
+    assert meta["length"] == len(correct) == plan["length"]
+    assert correct.tolist() == [int(h) for h in hand]
+    assert meta["summary"]["acc"] == pytest.approx(np.mean(hand[300:]))
+    assert meta["summary"]["n_detections"] == 0
+    assert meta["ground_truth"] == streams.mark_recurring(plan)
+
 

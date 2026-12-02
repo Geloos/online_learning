@@ -1,161 +1,184 @@
-"""Configuration of the extended-DDD experiment. Every hyperparameter of this
-experiment lives here; values shared with the detector study (generators,
-warm-up, delay window, vote/sensitivity settings) are re-exported from
-drift_ensemble.config so the two experiments cannot silently diverge.
-
-Importing this module imports drift_ensemble.config first, which sets
-JAVA_HOME (needed by capymoa) and puts the repo root (home of the shared
-streams.py) on sys.path.
-"""
-
-from drift_ensemble import config as base
+from drift_experiment import config as base
 
 # ---------------------------------------------------------------------------
-# Paths
+# Paths: every folder this experiment writes to and reads from. Every other
+# module uses these names instead of building its own paths.
+#   - RESULTS_DIR: everything the steps produce, except the statistics.
+#   - RUNS_DIR: one folder per synthetic run (step `ddd`).
+#   - REAL_RUNS_DIR: one folder per real-data run (step `real`).
+#   - STATISTICS_DIR: the tables and plots of step `ddd-stats`.
+#   - REAL_STATS_DIR: the statistics of the real-data runs (`ddd-stats`).
+#   - DATA_DIR: the real datasets' ARFF files (committed in data/).
 # ---------------------------------------------------------------------------
-RESULTS_DIR = base.PROJECT_ROOT / "results" / "results_ensemble"  # run outcomes
+RESULTS_DIR = base.PROJECT_ROOT / "results" / "results_ensemble"
 RUNS_DIR = RESULTS_DIR / "runs"
-# Statistics computed from the runs (analysis.py) live outside results/.
-ANALYSIS_DIR = base.PROJECT_ROOT / "statistics" / "ensemble_experiment"
-# Detector params tuned by the drift-ensemble experiment
-# (`python main.py select`), used by every method.
-SELECTED_PARAMS_PATH = base.TUNING_DIR / "selected_params.json"
+REAL_RUNS_DIR = RESULTS_DIR / "real"
+STATISTICS_DIR = base.PROJECT_ROOT / "statistics" / "ensemble_experiment"
+REAL_STATS_DIR = STATISTICS_DIR / "real"
+DATA_DIR = base.PROJECT_ROOT / "data"
 
 # ---------------------------------------------------------------------------
-# Extended DDD (Minku & Yao 2011 + drift-type-aware adaptive cap + pool)
+# Extended DDD: Minku & Yao 2011, plus the fast/slow drift classification,
+# an adaptive per-kind cap on the after-drift mode and a concept pool.
+#   - Ensembles: n_learners = 10 Hoeffding trees each (grace_period = 50,
+#     NaiveBayesAdaptive leaves; ht_baseline uses the same tree), trained by
+#     online bagging with Poisson lambda_low = 1.0 (low diversity) or
+#     lambda_high = 0.05 (high diversity).
+#   - W: multiplier on old-low's vote weight (1.0 = plain accuracy weights).
+#   - min_steps = 40: after a detection, no exit and no fast/slow
+#     classification before this many instances.
+#   - ref_window = 200: acc_ref, the main model's accuracy before the drift,
+#     is its accuracy over its last 200 instances.
+#   - tau = 0.10: an accuracy drop of old-low from acc_ref above tau makes
+#     the drift "fast", otherwise "slow".
+#   - The cap on the after-drift mode, per kind: cap_init = 500 until the
+#     kind has cap_min_history = 3 natural exits, then cap_margin = 1.5 x
+#     the 90th percentile of its last cap_history = 10 natural exit times,
+#     kept within [cap_floor, cap_ceil] = [100, 2000]. A forced exit
+#     multiplies it by cap_growth = 1.25 (at most cap_ceil).
+#   - pool_size = 5: at most 5 frozen ensembles in the concept pool.
+#   - forced_exit: False turns the cap off (plain DDD exits only).
 # ---------------------------------------------------------------------------
 DDD = {
-    "n_learners": 10,          # trees per ensemble
-    "lambda_low": 1.0,         # Poisson lambda, low diversity
-    "lambda_high": 0.05,       # Poisson lambda, high diversity
-    "grace_period": 50,        # Hoeffding tree grace period
+    "n_learners": 10,
+    "lambda_low": 1.0,
+    "lambda_high": 0.05,
+    "grace_period": 50,
     "leaf_prediction": "NaiveBayesAdaptive",
-    "W": 1.0,                  # multiplier on the old-low vote weight
-    "min_steps": 40,           # no exit / classification before this
-    "ref_window": 200,         # sliding window for acc_ref of the main model
-    "tau": 0.10,               # accuracy drop > tau -> "fast"
-    "cap_init": 500,           # cap until a kind has enough history
+    "W": 1.0,
+    "min_steps": 40,
+    "ref_window": 200,
+    "tau": 0.10,
+    "cap_init": 500,
     "cap_floor": 100,
     "cap_ceil": 2000,
-    "cap_margin": 1.5,         # cap = margin * p90(natural exit times)
-    "cap_growth": 1.25,        # cap *= growth on a forced exit
-    "cap_history": 10,         # natural exit times kept per kind
-    "cap_min_history": 3,      # natural exits needed before learning the cap
-    "pool_size": 5,            # max frozen ensembles in the concept pool
-    "forced_exit": True,       # False -> plain DDD (no cap)
+    "cap_margin": 1.5,
+    "cap_growth": 1.25,
+    "cap_history": 10,
+    "cap_min_history": 3,
+    "pool_size": 5,
+    "forced_exit": True,
 }
 
 # ---------------------------------------------------------------------------
-# Streams (shared streams.py): the drift-ensemble experiment's generators,
-# shorter streams (DDD runs live), plus the RECURRING mode.
+# Streams: what the shared streams.py generates for this experiment. They
+# are shorter than experiment 1's because DDD runs live (its errors depend
+# on its own alarms, so they can't be cached).
+#   - GENERATORS: the same 3 as experiment 1.
+#   - STREAM_SIZES: 8 drifts, one every 5,000 instances. A gradual drift
+#     lasts 1,000 instances. RECURRING cycles through n_concepts = 3
+#     concepts.
+#   - MODES: all 4 run and are scored:
+#       ABRUPT     8 abrupt drifts                        45,000 instances
+#       GRADUAL    8 gradual drifts                       53,000 instances
+#       MIXED      4 abrupt + 4 gradual, random order     49,000 instances
+#       RECURRING  like MIXED, cycling through 3 concepts 49,000 instances
 # ---------------------------------------------------------------------------
 GENERATORS = list(base.GENERATORS)
-MODES = ["ABRUPT", "GRADUAL", "MIXED", "RECURRING"]
-RECURRING_N_CONCEPTS = 3  # concepts revisited in a RECURRING stream
-STREAM_SIZES = {  # streams.plan_stream keyword arguments
+STREAM_SIZES = {
     "n_drifts": 8,
     "drift_every_n": 5_000,
     "gradual_width": 1_000,
-    "n_concepts": RECURRING_N_CONCEPTS,  # used by RECURRING only
+    "n_concepts": 3,
 }
+MODES = ["ABRUPT", "GRADUAL", "MIXED", "RECURRING"]
 
 # ---------------------------------------------------------------------------
-# Seeds (disjoint from the detector study's tuning and test seeds)
+# Seeds: SEEDS 201-210. A seed fixes the stream and the online-bagging
+# Poisson draws of DDD's ensembles: 3 generators x 4 modes x 10 seeds = 120
+# streams, each run once per method. They must not overlap experiment 1's
+# seeds (the asserts stop the program if they do).
 # ---------------------------------------------------------------------------
 SEEDS = list(range(201, 211))
 assert not set(SEEDS) & set(base.TUNING_SEEDS), "seeds overlap tuning seeds"
 assert not set(SEEDS) & set(base.TEST_SEEDS), "seeds overlap test seeds"
 
 # ---------------------------------------------------------------------------
-# Detection: the error stream of DDD's new-low ensemble is watched by one of
-# the detector study's 7 methods (drift_ensemble.runs.methods of
-# selected_params.json: one single per cluster member + the 3 ensembles).
-# There is no ens_raw: DDD resets the whole signal on every alarm (the
-# watched model is replaced), which would make it identical to
-# ens_raw_resetall (it was dropped from experiment 1 too).
+# Methods and scoring.
+#   - DDD's drift signal is one of experiment 1's 7 methods, with its tuned
+#     params (selected_params.json), watching new-low's 0/1 error.
+#   - BASELINES: ht_baseline, one Hoeffding tree with DDD's tree settings,
+#     prequential, never reset, no detection. It is deterministic, so it
+#     runs once per stream.
+#   - MIN_TRAINING_SIZE (warm-up) and MAX_DELAY (TP window): the same as
+#     experiment 1's.
 # ---------------------------------------------------------------------------
-MIN_TRAINING_SIZE = base.MIN_TRAINING_SIZE  # detector warm-up (instances)
-MAX_DELAY = base.MAX_DELAY  # alarm <-> drift matching window
-DUPLICATES_AS_FP = base.DUPLICATES_AS_FP
+BASELINES = ["ht_baseline"]
+MIN_TRAINING_SIZE = base.MIN_TRAINING_SIZE
+MAX_DELAY = base.MAX_DELAY
 
 # ---------------------------------------------------------------------------
-# Logging
+# Statistics (step `ddd-stats`), for one method.
+#   - STATS["method"]: ens_raw_resetall. It is also the only method run on
+#     the real data.
+#   - STATS["recovery"]: after a detected real drift, the instances after
+#     the detection until the accuracy counted from the detection first
+#     reaches level = 95% of the accuracy of the stable period before the
+#     drift. It is only checked after min_instances = 50 instances (after 1
+#     instance the accuracy is 0% or 100%).
+#   - STATS["acc_block"]: the accuracy plots show one point per block of 200
+#     instances. MIXED and RECURRING plots are aligned on each drift (their
+#     drift positions differ per seed), from pre = 1,000 instances before to
+#     post = 5,000 after its start.
 # ---------------------------------------------------------------------------
-LOG_EVERY = 100  # steps.csv keeps every LOG_EVERY-th step
+STATS = {
+    "method": "ens_raw_resetall",
+    "recovery": {"level": 0.95, "min_instances": 50},
+    "acc_block": 200,
+    "pre": 1000,
+    "post": 5000,
+}
 
 # ---------------------------------------------------------------------------
-# Analysis only (analysis.py): recovery after a detected real drift = how
-# many instances after the detection the accuracy counted from the detection
-# first reaches `level` x the accuracy of the stable period before the drift.
-# It is checked only after `min_instances` instances (after 1 instance the
-# accuracy is 0% or 100%).
+# Real datasets (step `real`): STATS["method"], one run per dataset with
+# bagging seed REAL_SEED. Their drift positions are unknown, so only the
+# accuracy after the warm-up, the number of detections and the accuracy
+# over time are reported.
+#   - REAL_DATASETS: per dataset its ARFF file in data/, its length, its
+#     md5 (checked before every run: a wrong file would silently change
+#     every result) and acc_block, the instances per point of its plot.
+#   - From OpenML (MOA's versions):
+#       Electricity  OpenML 151, elecNormNew
+#       Airlines     OpenML 1169, flight delayed or not
+#       Covtype      OpenML 150, covtypeNorm (normalized, original order),
+#                    7 classes
+#       Poker        OpenML 155, poker-lsn (Poker Hand), 10 classes
+#   - From the USP Data Stream Repository (Souza et al.):
+#       INSECTS_*    33 features, 6 balanced classes, drifts caused by lab
+#                    temperature changes (their positions are not in the
+#                    data): abrupt, gradual and incremental-reoccurring
+#       NOAA         rain or not, 8 features, 50 years of daily weather
+#       Rialto       10 Venice buildings from webcam images, 27 features;
+#                    day and night light changes recur
+#       GasSensor    6 gases, 128 features, 36 months of sensor ageing
+#       Posture      11 activities from body sensors, 3 features
 # ---------------------------------------------------------------------------
-RECOVERY = {"level": 0.95, "min_instances": 50}
-
-# Statistics are reported for one method: the one with the best DDD
-# accuracy. acc_block = the plots show one point per block of this many
-# instances; MIXED and RECURRING plots are aligned on each drift, from `pre`
-# before to `post` after its start (their drift positions differ per seed).
-STATS = {"method": "ens_raw_resetall", "acc_block": 200,
-         "pre": 1000, "post": 5000}
-
-# ---------------------------------------------------------------------------
-# Real datasets (`python main.py real`; runs.py, analysis.py): no known
-# drift positions, so only
-# prequential accuracy and detection counts are reported. Same DDD config
-# as the synthetic runs; only the best method, ONE run (seed REAL_SEED, the
-# user's choice), plus a no-change baseline. The ARFF files come
-# from OpenML (capymoa.datasets can't be imported here because it needs
-# torchvision, and its Dropbox links are blocked on this network). OpenML
-# 151 is the normalized Electricity (MOA's elecNormNew), the same data as
-# capymoa's Electricity; md5 = OpenML's checksum (verified on download).
-# ---------------------------------------------------------------------------
-DATA_DIR = base.PROJECT_ROOT / "data"  # downloaded datasets (not in git)
-REAL_RUNS_DIR = RESULTS_DIR / "real"
-REAL_STATS_DIR = ANALYSIS_DIR / "real"
-REAL_METHODS = [STATS["method"]]  # ens_raw_resetall only (user's choice)
-REAL_BASELINES = ["no_change"]  # predicts the previous instance's label
-REAL_RUN_METHODS = REAL_METHODS + REAL_BASELINES  # every run per dataset
-REAL_SEED = SEEDS[0]  # one run per dataset: bagging seed 201
+REAL_SEED = 201
 REAL_DATASETS = {
     "Electricity": {
         "file": "electricity.arff",
         "length": 45_312,
-        "url": "https://openml.org/data/v1/download/2419/electricity.arff",
         "md5": "8ca97867d960ae029ae3a9ac2c923d34",
-        "acc_block": 500,  # plot: one point per this many instances
+        "acc_block": 500,
     },
-    # OpenML 1169: MOA's airlines (Bifet & Ikonomovska), flight delayed y/n.
     "Airlines": {
         "file": "airlines.arff",
         "length": 539_383,
-        "url": "https://openml.org/data/v1/download/66526/airlines.arff",
         "md5": "2c1189a18602a2cfdfe952b7d262562b",
         "acc_block": 5_000,
     },
-    # OpenML 150: MOA's covtypeNorm (normalized, original order), 7 classes.
     "Covtype": {
         "file": "covtype.arff",
         "length": 581_012,
-        "url": "https://openml.org/data/v1/download/2418/covertype.arff",
         "md5": "9aed5f745bd2f9bea46e1622e9d5a5f3",
         "acc_block": 5_000,
     },
-    # OpenML 155: MOA's poker-lsn (Poker Hand), 10 classes, class last.
     "Poker": {
         "file": "pokerhand.arff",
         "length": 829_201,
-        "url": "https://openml.org/data/v1/download/2423/pokerhand.arff",
         "md5": "21773aa4931b1815ee7eaa7aaf4c7ac1",
         "acc_block": 5_000,
     },
-    # From the USP Data Stream Repository (Souza et al.), added 2026-11-24
-    # at the user's request. Its headerless CSVs (class last) were
-    # converted once to these ARFFs (numeric features a1..an, nominal
-    # class last), which are committed in data/; md5 = the ARFF's.
-    # INSECTS (Souza et al. 2020): 33 numeric features, 6 balanced
-    # classes, drifts caused by lab temperature changes (their positions
-    # are in the paper, not in the data).
     "INSECTS_abrupt": {
         "file": "insects_abrupt_balanced.arff",
         "length": 52_848,
@@ -174,33 +197,24 @@ REAL_DATASETS = {
         "md5": "f0c19875bc9088688205320a07e56a0a",
         "acc_block": 500,
     },
-    # NOAA weather (rain yes/no, 8 features, 50 years of daily data).
     "NOAA": {
         "file": "noaa.arff",
         "length": 18_159,
         "md5": "43158974ed169303218357082736b98a",
         "acc_block": 200,
     },
-    # Rialto (10 Venice buildings from webcam images, 27 features; day /
-    # night light changes recur).
     "Rialto": {
         "file": "rialto.arff",
         "length": 82_250,
         "md5": "a9def96c517dd954809971fc803b008f",
         "acc_block": 500,
     },
-    # Gas sensor array drift (6 gases, 128 features, 36 months of sensor
-    # ageing, in time order).
     "GasSensor": {
         "file": "gas_sensor.arff",
         "length": 13_910,
         "md5": "01415d918926a2dc4872977372fd9cfb",
         "acc_block": 200,
     },
-    # Posture (11 activities from body sensors, 3 features). The original
-    # CSV had 164,859 lines, but one held two rows glued together (a
-    # missing line break after "standing up from lying"); it was split
-    # into two rows during the conversion.
     "Posture": {
         "file": "posture.arff",
         "length": 164_860,
@@ -208,28 +222,3 @@ REAL_DATASETS = {
         "acc_block": 1_000,
     },
 }
-# The large datasets (540k-830k instances) need more JVM heap than the
-# synthetic runs: main.py runs the real step with these JVM args and at
-# most
-# REAL_MAX_WORKERS workers.
-REAL_JVM_ARGS = "-Xmx3g -Xss10M"
-REAL_MAX_WORKERS = 4
-
-
-def snapshot() -> dict:
-    """The values that define a run, stored in each run's meta.json."""
-    import streams
-
-    return {
-        "DDD": DDD,
-        "STREAM_SIZES": STREAM_SIZES,
-        "MIN_TRAINING_SIZE": MIN_TRAINING_SIZE,
-        "MAX_DELAY": MAX_DELAY,
-        "DUPLICATES_AS_FP": DUPLICATES_AS_FP,
-        "INIT_FUNCTION": streams.INIT_FUNCTION,
-        "CLUSTER_SIZE": base.CLUSTER_SIZE,
-        "DETECTOR_ORDER": base.DETECTOR_ORDER,
-        "VOTE": base.VOTE,
-        "SENS": base.SENS,
-        "LOG_EVERY": LOG_EVERY,
-    }

@@ -4,15 +4,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# Regenerable outputs of the drift-ensemble experiment.
-# results/results_drift_ensemble/tuning/ IS tracked: selected_params.json
-# (the tuned detector params) is needed to run either experiment.
-results/results_drift_ensemble/cache/
-results/results_drift_ensemble/test/
-results/results_drift_ensemble/screening/
-
-# Outputs of the extended-DDD experiment.
-results/results_ensemble/
+# Run outcomes and statistics of both experiments (main.py regenerates them).
+results/
+statistics/
 
 # data/ (the real datasets as ARFF) IS committed, except zips: the USP
 # Data Stream Repository zip (572 MiB, over GitHub's 100 MB file limit) is

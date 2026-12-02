@@ -1,28 +1,3 @@
-"""Extended DDD state machine (Minku & Yao, "DDD: A New Ensemble Approach
-For Dealing With Concept Drift", IEEE TKDE 2011), with three extensions:
-
-* drift-type awareness: min_steps after a detection, the drift is
-  classified "fast" or "slow" from the accuracy drop of the old-low
-  ensemble against the main model's pre-drift accuracy,
-* an adaptive per-kind cap on the after-drift mode (AdaptiveCap),
-* a concept pool of frozen past ensembles, one of which may be recalled as
-  a fifth voter (ConceptPool).
-
-The drift signal is any object with ``update(t, err) -> bool`` and
-``reset()`` (ensemble_experiment.models). Ensembles come from a
-``make_ensemble()`` factory and need ``predict(inst)``, ``learn(inst,
-lam)`` and ``frozen_copy()`` — both injected so the state machine is
-unit-testable without a JVM. The ground truth is never seen here.
-
-Two choices beyond the spec, both because the WATCHED model changes:
-  (a) every detection resets the whole drift signal (the new-low ensemble
-      it watches is replaced by a fresh one);
-  (b) an exit whose winner is not the current new-low also resets it.
-
-The parts it uses (accuracy trackers, adaptive cap, concept pool)
-are defined first.
-"""
-
 from __future__ import annotations
 
 import math
@@ -32,15 +7,111 @@ import numpy as np
 
 
 # ===========================================================================
-# Accuracy trackers
-#
-# Accuracy trackers used by the DDD state machine.
+# Hoeffding trees and online bagging (Oza & Russell), the ensembles DDD is
+# made of. The Java learners behind capymoa's HoeffdingTree are driven
+# directly to skip the wrapper's overhead. Each tree trains k ~
+# Poisson(lambda) times on an instance, as k separate calls (k = 0 skips
+# it). MOA's OzaBag trains once with weight k instead, which is NOT the same
+# for NB-adaptive trees (93-100% prediction agreement).
+#   - A tree votes the class with the most votes (ties: the lowest index)
+#     and abstains without votes; an ensemble takes the majority of the
+#     trees that vote (ties: the lowest label). Abstaining counts as wrong.
+#   - Frozen copies use MOA's copy(): Python's deepcopy doesn't duplicate
+#     the Java trees. A copy gets its own RNG, spawned from the original's.
+#   - EnsembleFactory: every ensemble gets its own RNG, spawned from the
+#     run's seed, so a run is reproducible.
+#   - ht_correct: the ht_baseline, ONE tree with DDD's tree settings,
+#     prequential (test-then-train), never reset; its correctness per
+#     instance.
+# ===========================================================================
+def _tree_vote(tree, ji) -> int | None:
+    from moa.core import Utils
+
+    votes = tree.getVotesForInstance(ji)
+    if len(votes) == 0:
+        return None
+    idx = int(Utils.maxIndex(votes))
+    if votes[idx] <= 0.0:
+        return None
+    return idx
+
+
+def majority(preds) -> int | None:
+    counts: dict[int, int] = {}
+    for p in preds:
+        if p is not None:
+            counts[p] = counts.get(p, 0) + 1
+    if not counts:
+        return None
+    best = max(counts.values())
+    return min(label for label, c in counts.items() if c == best)
+
+
+def new_tree(schema, *, grace_period: int, leaf_prediction: str,
+             seed: int = 1):
+    from capymoa.classifier import HoeffdingTree
+
+    return HoeffdingTree(schema=schema, grace_period=grace_period,
+                         leaf_prediction=leaf_prediction,
+                         random_seed=seed).moa_learner
+
+
+def ht_correct(stream, n: int, cfg: dict) -> np.ndarray:
+    tree = new_tree(stream.get_schema(), grace_period=cfg["grace_period"],
+                    leaf_prediction=cfg["leaf_prediction"])
+    correct = []
+    while stream.has_more_instances() and len(correct) < n:
+        inst = stream.next_instance()
+        ji = inst.java_instance
+        pred = _tree_vote(tree, ji)
+        correct.append(pred is not None and pred == int(inst.y_index))
+        tree.trainOnInstance(ji)
+    return np.asarray(correct, dtype=np.int8)
+
+
+class OnlineBaggingEnsemble:
+    def __init__(self, trees: list, rng: np.random.Generator):
+        self.trees = trees
+        self.rng = rng
+
+    def predict(self, inst) -> int | None:
+        ji = inst.java_instance
+        return majority(_tree_vote(tree, ji) for tree in self.trees)
+
+    def learn(self, inst, lam: float) -> None:
+        ji = inst.java_instance
+        ks = self.rng.poisson(lam, size=len(self.trees))
+        for tree, k in zip(self.trees, ks):
+            for _ in range(int(k)):
+                tree.trainOnInstance(ji)
+
+    def frozen_copy(self) -> "OnlineBaggingEnsemble":
+        return OnlineBaggingEnsemble([t.copy() for t in self.trees],
+                                     self.rng.spawn(1)[0])
+
+
+class EnsembleFactory:
+    def __init__(self, schema, cfg: dict, seed: int):
+        self.schema = schema
+        self.cfg = cfg
+        self.seed_seq = np.random.SeedSequence(seed)
+
+    def __call__(self) -> OnlineBaggingEnsemble:
+        rng = np.random.default_rng(self.seed_seq.spawn(1)[0])
+        trees = [new_tree(self.schema, grace_period=self.cfg["grace_period"],
+                          leaf_prediction=self.cfg["leaf_prediction"],
+                          seed=i + 1)
+                 for i in range(self.cfg["n_learners"])]
+        return OnlineBaggingEnsemble(trees, rng)
+
+
+# ===========================================================================
+# Accuracy trackers. PrequentialTracker: accuracy since the last reset and
+# its binomial std sqrt(acc (1 - acc) / n), 0 when n = 0 (Minku & Yao don't
+# define std; the binomial form is our choice). SlidingAcc: accuracy over
+# the last `window` values, None when empty.
 # ===========================================================================
 class PrequentialTracker:
-    """Accuracy since the last reset, plus its binomial standard deviation
-    std = sqrt(acc * (1 - acc) / n). Minku & Yao do not define std; the
-    binomial form is our choice (std = 0 when n = 0)."""
-
     __slots__ = ("n", "n_correct")
 
     def __init__(self):
@@ -74,8 +145,6 @@ class PrequentialTracker:
 
 
 class SlidingAcc:
-    """Accuracy over the last ``window`` correctness values (None if empty)."""
-
     def __init__(self, window: int):
         self.values: deque = deque(maxlen=window)
         self._sum = 0
@@ -97,38 +166,28 @@ class SlidingAcc:
 
 
 # ===========================================================================
-# Adaptive cap
-#
-# Adaptive per-kind cap on the length of DDD's after-drift mode.
-#
-# Each drift kind ("fast" / "slow") has its own cap. It starts at cap_init.
-# After cap_min_history natural exits of that kind it becomes
-# clip(margin * p90(recent natural exit times), floor, ceil). A forced exit
-# multiplies it by growth (capped at ceil) and is NOT recorded as an exit
-# time — recording the cap-length episodes would feed the cap back into
-# itself.
+# Adaptive cap on the length of the after-drift mode, one per drift kind
+# ("fast" / "slow"). It starts at cap_init. After cap_min_history natural
+# exits of its kind it becomes clip(cap_margin x p90(recent natural exit
+# times), cap_floor, cap_ceil). A forced exit multiplies it by cap_growth
+# (at most cap_ceil) and is NOT recorded as an exit time: recording
+# cap-length episodes would feed the cap back into itself.
 # ===========================================================================
 KINDS = ("fast", "slow")
 
 
 class AdaptiveCap:
-    def __init__(self, *, cap_init, cap_floor, cap_ceil, cap_margin,
-                 cap_growth, cap_history, cap_min_history):
-        self.floor = cap_floor
-        self.ceil = cap_ceil
-        self.margin = cap_margin
-        self.growth = cap_growth
-        self.min_history = cap_min_history
-        self.cap = {k: float(cap_init) for k in KINDS}
-        self.exit_times = {k: deque(maxlen=cap_history) for k in KINDS}
+    def __init__(self, cfg: dict):
+        self.floor = cfg["cap_floor"]
+        self.ceil = cfg["cap_ceil"]
+        self.margin = cfg["cap_margin"]
+        self.growth = cfg["cap_growth"]
+        self.min_history = cfg["cap_min_history"]
+        self.cap = {k: float(cfg["cap_init"]) for k in KINDS}
+        self.exit_times = {k: deque(maxlen=cfg["cap_history"])
+                           for k in KINDS}
         self.n_natural = {k: 0 for k in KINDS}
         self.n_forced = {k: 0 for k in KINDS}
-
-    @classmethod
-    def from_cfg(cls, cfg: dict) -> "AdaptiveCap":
-        keys = ("cap_init", "cap_floor", "cap_ceil", "cap_margin",
-                "cap_growth", "cap_history", "cap_min_history")
-        return cls(**{k: cfg[k] for k in keys})
 
     def get(self, kind: str) -> float:
         return self.cap[kind]
@@ -147,25 +206,23 @@ class AdaptiveCap:
 
 
 # ===========================================================================
-# Concept pool
-#
-# Concept pool: frozen ensembles of past concepts, FIFO eviction.
-#
-# Stored ensembles never learn. Recall works on a copy; a recalled ensemble
-# that wins its episode overwrites its own entry (no duplicate).
+# Concept pool: frozen ensembles of past concepts, at most max_size of them
+# (0 = no pool), oldest evicted first. add() returns (new id, evicted id).
+# Stored ensembles never learn: a recall trains a copy, and a recalled
+# ensemble that wins its episode overwrites its own entry, keeping the
+# entry's place in the eviction order (replace() is False if the entry was
+# evicted meanwhile).
 # ===========================================================================
 class ConceptPool:
     def __init__(self, max_size: int):
         self.max_size = max_size
-        self.entries: list[dict] = []  # oldest first
+        self.entries: list[dict] = []
         self._next_id = 0
 
     def __len__(self) -> int:
         return len(self.entries)
 
     def add(self, ensemble, step: int) -> tuple[int | None, int | None]:
-        """Store a frozen ensemble. Returns (new id, evicted id). With
-        max_size 0 the pool is disabled and nothing is stored."""
         if self.max_size <= 0:
             return None, None
         evicted = None
@@ -184,8 +241,6 @@ class ConceptPool:
         return None
 
     def replace(self, entry_id: int, ensemble, step: int) -> bool:
-        """Overwrite an entry's ensemble in place (its FIFO position is
-        kept). False if the entry was evicted meanwhile."""
         e = self.get(entry_id)
         if e is None:
             return False
@@ -198,21 +253,55 @@ class ConceptPool:
 
 
 # ===========================================================================
-# Extended DDD
+# Extended DDD (Minku & Yao, "DDD: A New Ensemble Approach For Dealing With
+# Concept Drift", IEEE TKDE 2011). The voters are new-low (nl), old-low
+# (ol), old-high (oh) and the recalled model (rc). Before a drift new-low is
+# the main model and predicts alone; new-high (high diversity) only learns.
+# One step():
+#   1. Every model predicts before any learns. After a drift the system
+#      prediction is a weighted vote (ties: lowest label): weights = the
+#      voters' accuracies since the detection, old-low's x W, normalized
+#      (all zero: equal). Pool entries are scored too, until min_steps.
+#   2. The drift detector sees new-low's 0/1 error (after the warm-up).
+#   3. An alarm: the main model of the ending concept goes to the pool (a
+#      frozen copy, only from before-mode), the ensembles are reassigned as
+#      in the paper's Algorithm 2, and an after-drift episode starts. An
+#      alarm during after-mode interrupts the open episode and keeps acc_ref.
+#   4. At min_steps after the detection the drift is classified: "fast" if
+#      old-low's accuracy dropped from acc_ref by more than tau, else "slow"
+#      (also "slow" without an acc_ref). At the same step the pool entry
+#      that scored best since the detection (ties: the most recent) is
+#      recalled as a fifth voter, as a copy.
+#   5. From min_steps on, an exit when new-low beats every other voter, or
+#      old-high / the recalled model beats every other by more than their
+#      stds (acc - std > acc + std), or, forced, at the kind's cap: the most
+#      accurate voter wins (ties: VOTERS order; old-low can only win here,
+#      likely after a false alarm). The winner becomes new-low; a recalled
+#      winner also overwrites its pool entry.
+#   6. Learning: new-low with lambda_low and new-high with lambda_high;
+#      after a drift old-low, old-high (now low diversity) and the recalled
+#      model with lambda_low.
+# Two choices beyond the paper, both because the watched model changes:
+# every alarm resets the whole drift detector, and so does an exit whose
+# winner isn't new-low. The detector is one of experiment 1's 7 methods
+# (update(t, err) -> bool, reset()), built by the caller from the tuned
+# params. It and the ensemble maker (make_ensemble(), an EnsembleFactory)
+# are passed in, so the tests use fakes; the ground truth is never seen
+# here.
 # ===========================================================================
-VOTERS = ("nl", "ol", "oh", "rc")  # new-low, old-low, old-high, recalled
+VOTERS = ("nl", "ol", "oh", "rc")
 WINNER_ATTR = {"nl": "new_low", "ol": "old_low", "oh": "old_high",
                "rc": "recalled"}
 
 
 class ExtendedDDD:
-    def __init__(self, cfg: dict, make_ensemble, signal, *,
+    def __init__(self, cfg: dict, make_ensemble, detector, *,
                  min_training_size: int = 0, listener=None):
         self.cfg = cfg
         self.make_ensemble = make_ensemble
-        self.signal = signal
+        self.detector = detector
         self.min_training_size = min_training_size
-        self.listener = listener  # optional callable(event dict)
+        self.listener = listener
 
         self.mode = "before"
         self.new_low = make_ensemble()
@@ -232,15 +321,12 @@ class ExtendedDDD:
         self.drop: float | None = None
 
         self.pool = ConceptPool(cfg["pool_size"])
-        self.cap = AdaptiveCap.from_cfg(cfg)
+        self.cap = AdaptiveCap(cfg)
 
-        self.episode: dict | None = None  # open after-mode episode
-        self.episodes: list[dict] = []  # finished episodes
+        self.episode: dict | None = None
+        self.episodes: list[dict] = []
         self.last_weights: dict[str, float] = {}
 
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
     def _emit(self, event: dict) -> None:
         if self.listener is not None:
             self.listener(event)
@@ -252,7 +338,6 @@ class ExtendedDDD:
                                      else [])
 
     def n_active_ensembles(self) -> int:
-        """Ensembles held (and trained): 2 before a drift, 4-5 after."""
         if self.mode == "before":
             return 2
         return 4 + (self.recalled is not None)
@@ -261,8 +346,6 @@ class ExtendedDDD:
         return getattr(self, WINNER_ATTR[voter])
 
     def vote_weights(self) -> dict[str, float]:
-        """Normalized accuracy weights of the after-mode voters; old-low's
-        accuracy is multiplied by W. All-zero -> equal weights."""
         voters = self.active_voters()
         raw = {v: self.trackers[v].acc for v in voters}
         raw["ol"] *= self.cfg["W"]
@@ -273,8 +356,6 @@ class ExtendedDDD:
 
     @staticmethod
     def weighted_vote(preds: dict, weights: dict) -> int | None:
-        """Sum of weights per predicted class; argmax, ties -> lowest
-        label. Voters predicting None are skipped."""
         scores: dict[int, float] = {}
         for v, p in preds.items():
             if p is not None:
@@ -284,27 +365,11 @@ class ExtendedDDD:
         best = max(scores.values())
         return min(label for label, s in scores.items() if s == best)
 
-    # ------------------------------------------------------------------
-    # Prediction
-    # ------------------------------------------------------------------
-    def _component_predictions(self, inst) -> dict:
-        return {v: self._ensemble(v).predict(inst)
-                for v in self.active_voters()}
-
-    def predict(self, inst) -> int | None:
-        preds = self._component_predictions(inst)
-        if self.mode == "before":
-            return preds["nl"]
-        return self.weighted_vote(preds, self.vote_weights())
-
-    # ------------------------------------------------------------------
-    # One prequential step: predict with everything, then update, then learn
-    # ------------------------------------------------------------------
     def step(self, t: int, inst) -> dict:
         y = int(inst.y_index)
 
-        # 1. Every prediction for step t before any component learns.
-        preds = self._component_predictions(inst)
+        preds = {v: self._ensemble(v).predict(inst)
+                 for v in self.active_voters()}
         if self.mode == "before":
             system_pred = preds["nl"]
             self.last_weights = {"nl": 1.0}
@@ -327,31 +392,27 @@ class ExtendedDDD:
             for pid, p in pool_preds.items():
                 self.pool_trackers[pid].update(p is not None and p == y)
 
-        # 2. Drift detection on new-low's error.
         detected = False
         exited = None
         if t >= self.min_training_size:
             err = int(preds["nl"] is None or preds["nl"] != y)
-            detected = bool(self.signal.update(t, err))
+            detected = bool(self.detector.update(t, err))
         if detected:
             self._on_detection(t)
         elif self.mode == "after":
-            # 3.
             self.steps_since_drift += 1
-            # 4.
             if self.steps_since_drift >= self.cfg["min_steps"]:
                 if self.steps_since_drift == self.cfg["min_steps"]:
                     self._classify()
                     self._recall(t)
                 exited = self._check_exit(t)
 
-        # 5. Learning.
         lo, hi = self.cfg["lambda_low"], self.cfg["lambda_high"]
         self.new_low.learn(inst, lo)
         self.new_high.learn(inst, hi)
         if self.mode == "after":
             self.old_low.learn(inst, lo)
-            self.old_high.learn(inst, lo)  # old-high switches to LOW
+            self.old_high.learn(inst, lo)
             if self.recalled is not None:
                 self.recalled.learn(inst, lo)
 
@@ -362,25 +423,19 @@ class ExtendedDDD:
             "exited": exited,
         }
 
-    # ------------------------------------------------------------------
-    # 3.1 Detection
-    # ------------------------------------------------------------------
     def _on_detection(self, t: int) -> None:
         was = self.mode
-        if self.episode is not None:  # detection during after-mode
+        if self.episode is not None:
             self._close_episode(t, "interrupted", winner=None)
 
         pool_add_id = evicted = None
         if was == "before":
-            # The main model of the ending concept goes to the pool,
-            # stored BEFORE the reassignment below.
             pool_add_id, evicted = self.pool.add(self.new_low.frozen_copy(),
                                                  t)
             if pool_add_id is not None:
                 self._emit({"type": "pool_add", "t": t, "id": pool_add_id,
                             "evicted": evicted})
 
-        # Reassignment (Minku & Yao, Algorithm 2).
         if was == "before" or (self.trackers["nl"].acc
                                > self.trackers["oh"].acc):
             self.old_low = self.new_low
@@ -390,13 +445,11 @@ class ExtendedDDD:
         self.new_low = self.make_ensemble()
         self.new_high = self.make_ensemble()
 
-        # An interrupted episode loses its recalled model.
         self.recalled = None
         self.recalled_pool_id = None
 
         if was == "before":
-            self.acc_ref = self.main_window.acc  # None if the window is empty
-        # (in after-mode the existing acc_ref is kept)
+            self.acc_ref = self.main_window.acc
 
         for tr in self.trackers.values():
             tr.reset()
@@ -405,7 +458,7 @@ class ExtendedDDD:
         self.steps_since_drift = 0
         self.kind = None
         self.drop = None
-        self.signal.reset()  # choice (a): the watched model was replaced
+        self.detector.reset()
         self.mode = "after"
 
         self.episode = {
@@ -421,9 +474,6 @@ class ExtendedDDD:
         }
         self._emit({"type": "detection", "t": t, "mode_before": was})
 
-    # ------------------------------------------------------------------
-    # 3.2 / 3.3 Classification and recall (at steps_since_drift == min_steps)
-    # ------------------------------------------------------------------
     def _classify(self) -> None:
         if self.acc_ref is None:
             self.kind = "slow"
@@ -439,24 +489,19 @@ class ExtendedDDD:
                       if e["id"] in self.pool_trackers]
         if not candidates:
             return
-        # Highest scoring accuracy; ties -> most recent (latest in FIFO
-        # order, i.e. the last maximum).
         best = None
         for e in candidates:
             acc = self.pool_trackers[e["id"]].acc
             if best is None or acc >= best[1]:
                 best = (e, acc)
         entry, acc = best
-        self.recalled = entry["ensemble"].frozen_copy()  # train the COPY
+        self.recalled = entry["ensemble"].frozen_copy()
         self.recalled_pool_id = entry["id"]
         self.trackers["rc"] = self.pool_trackers[entry["id"]].copy()
         self.episode["recalled_pool_id"] = entry["id"]
         self.episode["recall_score"] = acc
         self._emit({"type": "recall", "t": t, "id": entry["id"]})
 
-    # ------------------------------------------------------------------
-    # 3.4 Exit
-    # ------------------------------------------------------------------
     def _dominates(self, v: str, others: list[str]) -> bool:
         a = self.trackers[v]
         return all(a.acc - a.std > self.trackers[x].acc + self.trackers[x].std
@@ -479,8 +524,6 @@ class ExtendedDDD:
             winner, exit_type = "rc", "natural_recalled"
         elif (self.cfg.get("forced_exit", True)
               and self.steps_since_drift >= self.cap.get(self.kind)):
-            # Old-low may win here (likely a false alarm). Ties -> the
-            # first voter in VOTERS order.
             best = max(tr[v].acc for v in voters)
             winner = next(v for v in voters if tr[v].acc == best)
             exit_type = "forced"
@@ -495,14 +538,13 @@ class ExtendedDDD:
 
         main = self._ensemble(winner)
         if winner == "rc":
-            # Update the stored concept (no duplicate entry).
             if self.pool.replace(self.recalled_pool_id,
                                  self.recalled.frozen_copy(), t):
                 self._emit({"type": "pool_replace", "t": t,
                             "id": self.recalled_pool_id})
         if winner != "nl":
-            self.signal.reset()  # choice (b): the watched model changes
-        self.new_low = main  # new_high is kept
+            self.detector.reset()
+        self.new_low = main
 
         self.episode["cap_used"] = cap_used
         self._close_episode(t, exit_type, winner)
@@ -532,6 +574,5 @@ class ExtendedDDD:
         self.episode = None
 
     def finish(self, t_end: int) -> None:
-        """Close an episode still open when the stream ends."""
         if self.episode is not None:
             self._close_episode(t_end, "unfinished", winner=None)

@@ -1,5 +1,5 @@
-"""Extended DDD: its parts and the state machine, with fake ensembles and
-signals (no JVM).
+"""Extended DDD: online bagging (the JVM tests use real Hoeffding trees),
+its parts and the state machine, with fake ensembles and detectors.
 """
 
 from __future__ import annotations
@@ -13,11 +13,12 @@ from ensemble_experiment import config
 from ensemble_experiment.ddd import (
     AdaptiveCap,
     ConceptPool,
+    EnsembleFactory,
     ExtendedDDD,
     PrequentialTracker,
     SlidingAcc,
+    majority,
 )
-from ensemble_experiment.models import majority
 
 
 # ===========================================================================
@@ -126,7 +127,7 @@ def test_sliding_acc_window():
 
 # --- cap ----------------------------------------------------------------------
 def test_cap_fallback_before_min_history():
-    cap = AdaptiveCap(**CAP)
+    cap = AdaptiveCap(CAP)
     cap.on_natural_exit("fast", 100)
     cap.on_natural_exit("fast", 120)
     assert cap.get("fast") == 500  # only 2 < 3 natural exits
@@ -134,7 +135,7 @@ def test_cap_fallback_before_min_history():
 
 
 def test_cap_p90_update_and_kinds_independent():
-    cap = AdaptiveCap(**CAP)
+    cap = AdaptiveCap(CAP)
     for s in [100, 200, 300]:
         cap.on_natural_exit("fast", s)
     # p90 of [100, 200, 300] = 280 -> 1.5 * 280 = 420
@@ -143,7 +144,7 @@ def test_cap_p90_update_and_kinds_independent():
 
 
 def test_cap_clip_bounds():
-    cap = AdaptiveCap(**CAP)
+    cap = AdaptiveCap(CAP)
     for s in [10, 10, 10]:
         cap.on_natural_exit("fast", s)
     assert cap.get("fast") == 100  # floor
@@ -153,7 +154,7 @@ def test_cap_clip_bounds():
 
 
 def test_cap_forced_exit_grows_and_is_not_recorded():
-    cap = AdaptiveCap(**CAP)
+    cap = AdaptiveCap(CAP)
     cap.on_forced_exit("slow")
     assert cap.get("slow") == pytest.approx(625)
     assert len(cap.exit_times["slow"]) == 0
@@ -198,7 +199,7 @@ class _Inst:
 def test_learn_trains_each_tree_exactly_k_times():
     import numpy as np
 
-    from ensemble_experiment.models import OnlineBaggingEnsemble
+    from ensemble_experiment.ddd import OnlineBaggingEnsemble
 
     trees = [_CountingTree() for _ in range(10)]
     ens = OnlineBaggingEnsemble(trees, np.random.default_rng(3))
@@ -212,6 +213,61 @@ def test_majority_vote_ties_and_abstain():
     assert majority([1, 0]) == 0  # tie -> lowest label
     assert majority([None, 2, None]) == 2
     assert majority([None, None]) is None
+
+
+def _instances(n=600, seed=201):
+    from streams import make_stream
+
+    stream, _, _ = make_stream("Agrawal", "ABRUPT", seed, n_drifts=1,
+                               drift_every_n=n, gradual_width=100)
+    return stream.get_schema(), [stream.next_instance() for _ in range(n)]
+
+
+def _votes(tree, insts):
+    return [list(tree.getVotesForInstance(i.java_instance)) for i in insts]
+
+
+@pytest.mark.jvm
+def test_frozen_copy_is_independent():
+    schema, insts = _instances()
+    ens = EnsembleFactory(schema, config.DDD, seed=1)()
+    for inst in insts[:300]:
+        ens.learn(inst, 1.0)
+    copy = ens.frozen_copy()
+    probe = insts[300:350]
+    before = [_votes(t, probe) for t in ens.trees]
+    assert [_votes(t, probe) for t in copy.trees] == before
+    for inst in insts[300:]:
+        copy.learn(inst, 1.0)
+    assert [_votes(t, probe) for t in ens.trees] == before
+    assert [_votes(t, probe) for t in copy.trees] != before
+
+
+@pytest.mark.jvm
+def test_trees_use_nb_adaptive_leaves_and_grace_period():
+    schema, _ = _instances(10)
+    ens = EnsembleFactory(schema, config.DDD, seed=1)()
+    assert len(ens.trees) == config.DDD["n_learners"]
+    opts = {str(o.getName()): str(o.getValueAsCLIString())
+            for o in ens.trees[0].getOptions().getOptionArray()}
+    assert opts["leafprediction"] == "NBAdaptive"
+    assert opts["gracePeriod"] == str(config.DDD["grace_period"])
+
+
+@pytest.mark.jvm
+def test_ensemble_predicts_after_learning_and_is_reproducible():
+    schema, insts = _instances(300)
+
+    def run():
+        ens = EnsembleFactory(schema, config.DDD, seed=7)()
+        assert ens.predict(insts[0]) is None  # nothing learned yet
+        for inst in insts[:200]:
+            ens.learn(inst, 1.0)
+        return [ens.predict(i) for i in insts[200:]]
+
+    preds = run()
+    assert all(p in (0, 1) for p in preds)
+    assert run() == preds
 
 
 # ===========================================================================
@@ -238,7 +294,7 @@ def set_acc(ddd, voter, n, correct):
 
 def enter_after(ddd, t=0):
     """Fire the stub signal at step t (y=0, every fake predicts 0)."""
-    ddd.signal.fire_at.add(t)
+    ddd.detector.fire_at.add(t)
     ddd.step(t, FakeInst(0))
     assert ddd.mode == "after"
 
@@ -294,7 +350,7 @@ def test_detection_with_empty_window_gives_acc_ref_none_and_slow():
     # use an explicitly emptied window to cover the None branch.
     ddd.main_window.reset()
     ddd.mode = "before"
-    ddd.signal.fire_at.add(0)
+    ddd.detector.fire_at.add(0)
     # bypass step(): call the handler directly with an empty window
     ddd._on_detection(0)
     assert ddd.acc_ref is None
@@ -460,7 +516,7 @@ def test_all_predictions_before_any_learning():
     ddd.pool.add(FakeEnsemble(0, log), 0)
     for t in range(8):
         if t == 2:
-            ddd.signal.fire_at.add(2)
+            ddd.detector.fire_at.add(2)
         log.clear()
         ddd.step(t, FakeInst(0))
         kinds = [k for k, _ in log]

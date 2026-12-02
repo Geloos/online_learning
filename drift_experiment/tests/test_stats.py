@@ -6,17 +6,10 @@ from __future__ import annotations
 import json
 import math
 
-import pandas as pd
 import pytest
 
-from drift_ensemble import config, stats
-from drift_ensemble.runs import load_runs
-from drift_ensemble.stats import (
-    compute_metrics,
-    delay_curve,
-    match_alarms,
-    per_type,
-)
+from drift_experiment import config, stats
+from drift_experiment.stats import compute_metrics, load_runs, match_alarms
 
 
 # ===========================================================================
@@ -49,14 +42,11 @@ def test_alarm_just_outside_window_is_fp():
     assert (m.tp, m.fp, m.fn) == (0, 2, 2)
 
 
-def test_duplicates_counted_as_fp_or_ignored():
-    m = match_alarms([1100, 1200, 1300], TRUTH, max_delay=1000,
-                     duplicates_as_fp=True)
-    assert (m.tp, m.fp, m.fn) == (1, 2, 1)
+def test_duplicates_are_neither_tp_nor_fp():
+    # one TP per drift; further alarms in its window count as nothing
+    m = match_alarms([1100, 1200, 1300], TRUTH, max_delay=1000)
+    assert (m.tp, m.fp, m.fn) == (1, 0, 1)
     assert m.duplicate_alarms == [1200, 1300]
-    m2 = match_alarms([1100, 1200, 1300], TRUTH, max_delay=1000,
-                      duplicates_as_fp=False)
-    assert (m2.tp, m2.fp, m2.fn) == (1, 0, 1)
 
 
 def test_fn_when_no_alarm():
@@ -119,32 +109,16 @@ def test_tf2_rewards_fast_detection_and_punishes_firing_all_the_time():
     assert fast > late > spam["tf2"]
 
 
-def test_delay_curve():
-    # Single drift, alarm 150 after the start: detected for m >= 200 only.
-    truth = gt((1000, 0, "ABRUPT"))
-    points = delay_curve([1150], truth, delay_grid=[100, 200, 300])
-    assert [p["recall"] for p in points] == [0.0, 1.0, 1.0]
-    # NDT = 150 / max delay: 0.75 at 200, 0.5 at 300
-    assert [p["tf2"] for p in points] == pytest.approx(
-        [0.0, tf2(1.0, 0.25), tf2(1.0, 0.5)])
-
-
-def test_per_type():
-    truth = gt((1000, 0, "ABRUPT"), (3000, 500, "GRADUAL"),
-               (6000, 0, "ABRUPT"))
-    res = per_type([1100, 3600], truth, max_delay=1000)
-    assert res["ABRUPT"]["n_drifts"] == 2
-    assert res["ABRUPT"]["recall"] == 0.5
-    assert res["ABRUPT"]["mean_delay"] == 100.0
-    assert res["GRADUAL"]["recall"] == 1.0
-    assert res["GRADUAL"]["mean_delay"] == 600.0
+def test_compute_metrics_counts_duplicates():
+    r = compute_metrics([1100, 1200, 1300, 500], TRUTH, 1000, 11000, 1000)
+    assert (r["tp"], r["fp"], r["n_dup"]) == (1, 1, 2)
 
 
 # ===========================================================================
 # Statistics
 #
-# stats.py: per-run metrics, delays, medians, delay curves and the
-# statistics folder, on fake run folders (no JVM).
+# stats.py: per-run metrics, delays, medians and the statistics folder, on
+# fake run folders (no JVM).
 # ===========================================================================
 # One abrupt drift at 2000 and one gradual drift over [5000, 7000].
 RUN_TRUTH = [{"start": 2000, "end": 2000, "type": "ABRUPT"},
@@ -224,46 +198,20 @@ def test_mean_differs_from_median_on_a_failed_generator(tmp_path):
     assert s.iloc[0]["tf2_mean"] == pytest.approx(2 * SEED1_TF2 / 3)
 
 
-def test_delay_curve_zero_and_full_window(runs):
-    curve = stats.delay_curve_table(runs, grid=[0, config.MAX_DELAY])
-    at = curve.set_index("max_delay")
-    # max delay 0: the abrupt drift needs an alarm exactly at 2000 (missed);
-    # the gradual drift is still hit inside its transition (6000, seed 1).
-    assert at.loc[0, "recall"] == pytest.approx((0.5 + 0.0) / 2)
-    # at the full window the curve equals the scored metrics
-    runs_df = stats.run_table(runs)
-    for metric in stats.METRICS:
-        assert at.loc[config.MAX_DELAY, metric] == pytest.approx(
-            runs_df[metric].mean())
-
-
 def test_run_table_counts_duplicates_and_false_alarm_rate(tmp_path):
     _write_run(tmp_path, 1, [2100, 2200, 9000])
     row = stats.run_table(load_runs(tmp_path)).iloc[0]
     assert row["n_dup"] == 1  # 2200 repeats the drift found at 2100
-    assert row["fp"] == 2  # the duplicate and 9000
-    assert row["far"] == pytest.approx(2 / 9)  # per 1000 after warm-up
+    assert row["fp"] == 1  # only 9000: the duplicate is not an FP
+    assert row["far"] == pytest.approx(1 / 9)  # per 1000 after warm-up
 
 
 def test_per_type_mixed_splits_abrupt_and_gradual(runs):
     df = stats.per_type_mixed(runs).set_index("drift_type")
     assert df.loc["ABRUPT", "recall"] == 1.0  # both seeds found it
     assert df.loc["GRADUAL", "recall"] == 0.5  # only seed 1
-
-
-def test_first_to_fire_and_diversity(tmp_path):
-    _write_run(tmp_path, 1, [2100, 6000], method="single_SEED_GRADUAL")
-    _write_run(tmp_path, 1, [2050], method="single_STEPD_ABRUPT")
-    runs = load_runs(tmp_path)
-    first = stats.first_to_fire(runs).set_index("drift_type")
-    assert first.loc["ABRUPT", "member"] == "STEPD_ABRUPT"  # 2050 < 2100
-    assert first.loc["ABRUPT", "cluster"] == "ABRUPT"
-    assert first.loc["GRADUAL", "member"] == "SEED_GRADUAL"  # STEPD missed
-    div = stats.diversity(runs).iloc[0]
-    assert (div["member_a"], div["member_b"]) == ("STEPD_ABRUPT",
-                                                  "SEED_GRADUAL")
-    assert (div["n11"], div["n01"], div["n10"], div["n00"]) == (1, 1, 0, 0)
-    assert div["disagreement"] == 0.5
+    assert df.loc["ABRUPT", "mean_delay"] == 200.0  # delays 100 and 300
+    assert df.loc["GRADUAL", "mean_delay"] == 1000.0  # seed 1 only
 
 
 def test_significance_pairs_each_ensemble_with_each_single(tmp_path):
@@ -278,52 +226,29 @@ def test_significance_pairs_each_ensemble_with_each_single(tmp_path):
     assert row["p_value"] < 0.05
 
 
-def test_sensitivity_summary_and_runtime(tmp_path):
+def test_runtime(tmp_path):
     _write_run(tmp_path, 1, [2100], method="ens_cluster_sens")
-    meta_path = tmp_path / "SEA,MIXED,1,ens_cluster_sens" / "meta.json"
-    meta = json.loads(meta_path.read_text())
-    meta["final_levels"] = {"SEED_GRADUAL": 2.0, "RDDM_ABRUPT": 0.0}
-    meta_path.write_text(json.dumps(meta))
-    runs = load_runs(tmp_path)
-    s = stats.sensitivity_summary(runs).set_index("member")
-    assert s.loc["SEED_GRADUAL", "mean_final_level"] == 2.0
-    assert s.loc["RDDM_ABRUPT", "mean_final_level"] == 0.0
-    rt = stats.runtime(runs).iloc[0]
+    rt = stats.runtime(load_runs(tmp_path)).iloc[0]
     assert (rt["method"], rt["n_runs"]) == ("ens_cluster_sens", 1)
 
 
-def test_tuning_heatmaps(tmp_path):
-    rows = [{"detector": "RDDM", "mode": "ABRUPT", "generator": "SEA",
-             "seed": 1, "tf2": 0.5,
-             "params": json.dumps({"min_n_instances": n,
-                                   "drift_level": lvl})}
-            for n in (100, 500) for lvl in (1.5, 2.0)]
-    csv = tmp_path / "tuning_runs.csv"
-    pd.DataFrame(rows).to_csv(csv, index=False)
-    files = stats.plot_tuning_heatmaps(tmp_path / "out", csv)
-    assert files == ["RDDM_ABRUPT.png"]
-    assert (tmp_path / "out" / "RDDM_ABRUPT.png").exists()
-
-
-def test_run_statistics_writes_every_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "TUNING_DIR", tmp_path / "no_tuning")
+def test_stats_writes_every_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SELECTED_PARAMS",
+                        tmp_path / "no_tuning" / "selected_params.json")
     test_dir, out = tmp_path / "test", tmp_path / "out"
     for seed, alarms in [(1, [2100, 6000, 9000]), (2, [2300])]:
         _write_run(test_dir, seed, alarms)
         _write_run(test_dir, seed, alarms, mode="ABRUPT",
                    method="ens_raw_resetall")
-    summary = stats.run_statistics(test_dir, out)
+    summary = stats.stats(test_dir, out)
     assert len(summary) == 2
     names = {p.relative_to(out).as_posix() for p in out.rglob("*")
              if p.is_file()}
-    assert {"runs.csv", "delays.csv", "metrics.csv", "delay_curve.csv",
-            "significance.csv", "per_type_mixed.csv", "first_to_fire.csv",
-            "diversity.csv", "sensitivity_summary.csv",
-            "runtime.csv"} <= names
+    assert names == {"runs.csv", "delays.csv", "metrics.csv",
+                     "significance.csv", "per_type_mixed.csv", "runtime.csv",
+                     "ABRUPT/ensembles.png", "MIXED/singles.png"}
     assert {"n_dup", "far_mean", "far_std"} <= set(summary.columns)
     # ABRUPT has only an ensemble run, MIXED only a single-detector run
-    assert {"ABRUPT/delay_curve.png", "ABRUPT/ensembles.png",
-            "MIXED/delay_curve.png", "MIXED/singles.png"} <= names
     assert "ABRUPT/singles.png" not in names
     assert "MIXED/ensembles.png" not in names
     assert not (out / "GRADUAL").exists()  # no runs of that mode
@@ -340,5 +265,5 @@ def test_roster_order_and_stale_runs(tmp_path):
     assert load_runs(tmp_path, {"clusters": {}}) == []  # stale
 
 
-def test_run_statistics_without_runs(tmp_path):
-    assert stats.run_statistics(tmp_path / "none", tmp_path / "out").empty
+def test_stats_without_runs(tmp_path):
+    assert stats.stats(tmp_path / "none", tmp_path / "out").empty

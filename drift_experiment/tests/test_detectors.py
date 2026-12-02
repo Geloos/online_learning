@@ -1,27 +1,17 @@
 """Detectors and ensembles: the ensembles' state machines (StubDetector
-fakes, no JVM), the full reset and mid-stream thresholds (some with a
-JVM), and KSWIN (no JVM).
+fakes, no JVM), and the full reset (with a JVM).
 """
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 
-from drift_ensemble import config
-from drift_ensemble.detectors import (
+from drift_experiment import config
+from drift_experiment.detectors import (
     ClusterSensitivityEnsemble,
     ClusterVoteEnsemble,
-    get_threshold,
-    ks_critical_count,
-    ks_pvalue_equal_sizes,
-    KSWIN,
-    make_detector,
     RawResetAllEnsemble,
     reset_detector,
-    set_threshold,
-    threshold_for_level,
-    THRESHOLD_TARGETS,
 )
 
 
@@ -185,44 +175,60 @@ def test_vote_cross_cluster_fires_never_pair():
 # ===========================================================================
 # ClusterSensitivityEnsemble
 #
-# Unit tests for ClusterSensitivityEnsemble and threshold_for_level
-# (no JVM; StubDetector fakes + a recording apply_fn).
+# Unit tests for ClusterSensitivityEnsemble and its threshold rule
+# (no JVM; StubDetector fakes + a recording rebuild_fn).
 #
 # StubDetector fires on scripted add_element call indices; the loops below
 # call update(t, 0) once per t, so call index == t.
 # ===========================================================================
-BASE = {"STEPD": 0.01, "SEED": 0.01, "HDDMWeighted": 0.001, "RDDM": 2.0}
+BASE = {"STEPD": 0.01, "SEED": 0.01, "HDDMWeighted": 0.001, "RDDM": 2.0,
+        "DDM": 3.0, "HDDMAverage": 0.001, "ADWIN": 0.002}
 LATE = 1.0
 L_MAX = 3.0
-
-
-def fake_threshold(name, base, level):
-    return (name, base, level)  # traceable stand-in
+SCALE = config.SENS["SCALE"]
+LIMITS = dict(prob_max=config.SENS["PROB_MAX"],
+              std_level_min=config.SENS["STD_LEVEL_MIN"])
 
 
 def make_sens(fire_at: dict[str, tuple]):
     applied = []
+
+    def rebuild(name, value):
+        """Records the call and returns a NEW stub that continues the old
+        one's script (stubs fire by script, not by threshold)."""
+        applied.append((name, value))
+        old = ens.detectors[name]
+        new = StubDetector(old.fire_at)
+        new.n_calls = old.n_calls
+        return new
+
     ens = ClusterSensitivityEnsemble(
         detectors={n: StubDetector(fire_at.get(n, ())) for n in ORDER},
         clusters=dict(CLUSTERS),
         order=ORDER,
         base_thresholds=dict(BASE),
+        scales={n: SCALE[n] for n in ORDER},
+        **LIMITS,
         window=WINDOW,
         late_step=LATE,
         l_max=L_MAX,
-        threshold_fn=fake_threshold,
-        apply_fn=lambda name, det, value: applied.append((name, value)),
+        rebuild_fn=rebuild,
     )
     return ens, applied
 
 
 def test_late_voter_becomes_more_sensitive_first_untouched():
     ens, applied = make_sens({"SEED": (100,), "RDDM": (150,)})
+    old = dict(ens.detectors)
     run(ens, 200)
+    # only the late voter was replaced by a new detector
+    assert {n for n in ORDER if ens.detectors[n] is not old[n]} == {"RDDM"}
     assert ens.alarms == [150]
     assert ens.levels["RDDM"] == pytest.approx(LATE * 50 / WINDOW)  # 0.2
     assert ens.levels["SEED"] == 0.0
-    assert applied == [("RDDM", ("RDDM", 2.0, ens.levels["RDDM"]))]
+    # RDDM's drift_level 2.0 - 0.15 x 0.2: the new detector's threshold
+    expected = BASE["RDDM"] + SCALE["RDDM"][2] * ens.levels["RDDM"]
+    assert applied == [("RDDM", pytest.approx(expected))]
     assert ens.sens_log == [{"t": 150, "detector": "RDDM",
                              "level": ens.levels["RDDM"],
                              "threshold": applied[0][1], "reason": "late"}]
@@ -297,39 +303,58 @@ def test_sens_cross_cluster_fires_never_pair():
 
 
 # ---------------------------------------------------------------------------
-# threshold_for_level (driven by config.SENS)
+# ClusterSensitivityEnsemble.threshold (driven by config.SENS)
 # ---------------------------------------------------------------------------
+def _threshold(name, base, level):
+    """The threshold the sens ensemble gives detector ``name`` (tuned
+    threshold ``base``) at ``level``: a 2-member ensemble of that detector."""
+    ens = ClusterSensitivityEnsemble(
+        detectors={"a": StubDetector(), "b": StubDetector()},
+        clusters={"a": "c", "b": "c"}, order=["a", "b"],
+        base_thresholds={"a": base, "b": base},
+        scales={"a": SCALE[name], "b": SCALE[name]}, **LIMITS,
+        window=WINDOW, late_step=LATE, l_max=L_MAX, rebuild_fn=None)
+    ens.levels["a"] = level
+    return ens.threshold("a")
+
+
 def test_threshold_level_zero_is_base():
     for name, base in BASE.items():
-        assert threshold_for_level(name, base, 0.0) == pytest.approx(base)
+        assert _threshold(name, base, 0.0) == pytest.approx(base)
 
 
 def test_threshold_mul_and_cap():
     f = config.SENS["SCALE"]["STEPD"][2]
-    assert threshold_for_level("STEPD", 0.01, 1.0) == pytest.approx(0.01 * f)
-    assert threshold_for_level("STEPD", 0.01, -2.0) == pytest.approx(
+    assert _threshold("STEPD", 0.01, 1.0) == pytest.approx(0.01 * f)
+    assert _threshold("STEPD", 0.01, -2.0) == pytest.approx(
         0.01 / f ** 2)
-    assert threshold_for_level("STEPD", 0.3, 3.0) == config.SENS["PROB_MAX"]
+    assert _threshold("STEPD", 0.3, 3.0) == config.SENS["PROB_MAX"]
 
 
-def test_threshold_rddm_add_and_floor():
-    a = config.SENS["SCALE"]["RDDM"][2]
-    assert threshold_for_level("RDDM", 2.0, 2.0) == pytest.approx(2.0 + 2 * a)
-    assert threshold_for_level("RDDM", 2.0, -1.0) > 2.0  # stricter
-    assert threshold_for_level("RDDM", 1.2, 3.0) == \
-        config.SENS["RDDM_LEVEL_MIN"]
+def test_threshold_std_add_and_floor():
+    # RDDM's drift_level and DDM's out_control_level (std units)
+    for name in ("RDDM", "DDM"):
+        a = config.SENS["SCALE"][name][2]
+        assert _threshold(name, 2.0, 2.0) == pytest.approx(
+            2.0 + 2 * a)
+        assert _threshold(name, 2.0, -1.0) > 2.0  # stricter
+        floor = config.SENS["STD_LEVEL_MIN"]
+        assert _threshold(name, 1.2, 3.0) == floor
 
 
 def test_positive_level_is_always_more_sensitive():
-    # mul thresholds rise (higher p-value/delta/confidence = more alarms);
-    # RDDM's drift_level falls.
-    for name in ORDER:
-        lo = threshold_for_level(name, BASE[name], -1.0)
-        hi = threshold_for_level(name, BASE[name], 1.0)
-        if name == "RDDM":
-            assert hi < BASE[name] < lo
+    # For all 7 detectors: mul thresholds rise (higher p-value / delta /
+    # confidence = more alarms); the std-unit thresholds of RDDM and DDM
+    # fall.
+    assert set(BASE) == set(config.SENS["SCALE"])
+    for name, (_, kind, _) in config.SENS["SCALE"].items():
+        base = BASE[name]
+        lo = _threshold(name, base, -1.0)
+        hi = _threshold(name, base, 1.0)
+        if kind == "add":
+            assert hi < base < lo, name
         else:
-            assert lo < BASE[name] < hi
+            assert lo < base < hi, name
 
 
 # ===========================================================================
@@ -358,144 +383,3 @@ def _fires(with_reset: bool) -> list[int]:
 @pytest.mark.jvm
 def test_reset_detector_changes_moa_state():
     assert _fires(False) != _fires(True)
-
-
-# ===========================================================================
-# Mid-stream thresholds
-#
-# set_threshold really changes a live MOA detector's drift threshold
-# mid-stream, and the change survives self-resets and reset_detector (guards
-# the capymoa 0.9.0 / MOA private-field quirk used by ens_cluster_sens).
-# ===========================================================================
-SWITCH = 2000
-# name -> (strict params, threshold kwarg, sensitive value)
-CASES = {
-    "STEPD": (dict(window_size=30, alpha_drift=1e-5), "alpha_drift", 0.05),
-    "SEED": (dict(delta=1e-6, epsilon_prime=0.0025, block_size=32,
-                  alpha=0.5), "delta", 0.05),
-    "HDDMWeighted": (dict(drift_confidence=1e-6, lambda_=0.05,
-                          test_type="One-sided"), "drift_confidence", 0.05),
-    "RDDM": (dict(min_n_instances=30, drift_level=3.0), "drift_level", 1.5),
-}
-
-
-def _errors():
-    rng = np.random.default_rng(1)
-    p = np.r_[np.full(4000, .20), np.full(4000, .26),
-              np.full(4000, .20), np.full(4000, .26)]
-    return (rng.random(len(p)) < p).astype(float)
-
-
-def _run(det, errors, hook=None) -> list[int]:
-    alarms = []
-    for t, e in enumerate(errors):
-        if t == SWITCH and hook is not None:
-            hook(det)
-        det.add_element(float(e))
-        if det.detected_change():
-            alarms.append(t)
-    return alarms
-
-
-def _after(alarms):
-    return sum(t >= SWITCH for t in alarms)
-
-
-@pytest.mark.jvm
-@pytest.mark.parametrize("name", list(CASES))
-def test_set_threshold_updates_option_and_field(name):
-    params, _, value = CASES[name]
-    det = make_detector(name, params)
-    set_threshold(det, name, value)
-    assert get_threshold(det, name) == pytest.approx(value)
-    option_name = THRESHOLD_TARGETS[name][0]
-    assert float(str(det.get_params()[option_name])) == pytest.approx(value)
-    # survives self-resets after alarms and an explicit full reset
-    _run(det, _errors())
-    assert get_threshold(det, name) == pytest.approx(value)
-    reset_detector(det)
-    assert get_threshold(det, name) == pytest.approx(value)
-
-
-@pytest.mark.jvm
-@pytest.mark.parametrize("name", list(CASES))
-def test_strict_to_sensitive_mid_stream(name):
-    params, _, value = CASES[name]
-    errors = _errors()
-    strict = _run(make_detector(name, params), errors)
-    switched = _run(make_detector(name, params), errors,
-                    lambda d: set_threshold(d, name, value))
-    assert _after(switched) > _after(strict)
-
-
-@pytest.mark.jvm
-@pytest.mark.parametrize("name", list(CASES))
-def test_sensitive_to_strict_mid_stream(name):
-    params, key, value = CASES[name]
-    errors = _errors()
-    strict_value = params[key]
-    sensitive = {**params, key: value}
-    switched = _run(make_detector(name, sensitive), errors,
-                    lambda d: set_threshold(d, name, strict_value))
-    assert _after(switched) <= 1
-
-
-# ===========================================================================
-# KSWIN (our own implementation, screening only; no JVM)
-# ===========================================================================
-def _kswin_alarms(det, xs):
-    alarms = []
-    for t, x in enumerate(xs):
-        det.add_element(float(x))
-        if det.detected_change():
-            alarms.append(t)
-    return alarms
-
-
-@pytest.mark.parametrize("r,alpha", [(30, 0.005), (50, 0.0001), (100, 0.05)])
-def test_kswin_critical_count_matches_scipy(r, alpha):
-    from scipy.stats import ks_2samp
-
-    def p(d):
-        ones = np.zeros(r)
-        ones[:d] = 1
-        return ks_2samp(ones, np.zeros(r), method="exact").pvalue
-
-    d = ks_critical_count(r, alpha)
-    assert p(d) <= alpha < p(d - 1)
-    for k in range(2, r + 1):
-        assert ks_pvalue_equal_sizes(r, k) == pytest.approx(p(k), abs=1e-12)
-    assert d / r > 0.1  # the libraries' extra "statistic > 0.1" never binds
-
-
-def test_kswin_constant_input_never_fires():
-    for x in (0, 1):
-        assert _kswin_alarms(KSWIN(0.05, 100, 30), [x] * 5000) == []
-
-
-def test_kswin_fires_when_the_newest_part_has_enough_ones():
-    det = KSWIN(alpha=0.005, window_size=100, stat_size=30)
-    # 0s, then 1s: the older part stays all 0s, so the sample is fixed and
-    # the fire comes exactly when the newest 30 hold d_crit 1s.
-    alarms = _kswin_alarms(det, [0] * 200 + [1] * 70)
-    assert alarms[0] == 200 + det.d_crit - 1
-    # after a fire only stat_size inputs are kept: no test for 70 inputs
-    assert all(a >= alarms[0] + 70 for a in alarms[1:])
-
-
-def test_kswin_is_deterministic_per_seed_and_reset_restarts_it():
-    rng = np.random.default_rng(3)
-    xs = np.r_[rng.random(3000) < 0.2, rng.random(3000) < 0.4].astype(int)
-    a = _kswin_alarms(KSWIN(0.01, 300, 50, seed=7), xs)
-    det = KSWIN(0.01, 300, 50, seed=7)
-    _kswin_alarms(det, xs[:1234])
-    det.reset()
-    assert _kswin_alarms(det, xs) == a
-    assert a and any(3000 <= t < 3600 for t in a)  # the 20% -> 40% rise
-
-
-def test_kswin_rejects_bad_configs_and_inputs():
-    with pytest.raises(ValueError):
-        KSWIN(0.01, window_size=100, stat_size=51)
-    with pytest.raises(ValueError):
-        KSWIN().add_element(0.5)

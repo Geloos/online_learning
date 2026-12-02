@@ -181,10 +181,6 @@ def stream_from_plan(plan: dict):
     import contextlib
     import io
 
-    # capymoa needs JAVA_HOME before its first import.
-    from drift_ensemble.config import ensure_java_home
-
-    ensure_java_home()
     from capymoa.stream.drift import AbruptDrift, DriftStream, GradualDrift
 
     generator = plan["generator"]
