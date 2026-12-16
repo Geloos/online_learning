@@ -183,6 +183,28 @@ def test_pool_disabled():
     assert len(pool) == 0
 
 
+def test_pool_confirmed_waits_and_never_stores_more_than_max_size():
+    pool = ConceptPool(3, "confirmed")
+    for name in "AB":
+        pool.add(name, 0)
+        assert pool.settle(True) is None
+    c, ev = pool.add("C", 1)
+    assert ev is None and len(pool) == 3  # 2 entries + the pending one
+    assert [e["ensemble"] for e in pool.stored()] == ["A", "B", "C"]
+    assert pool.get(c)["ensemble"] == "C"
+    assert pool.settle(False) is None  # dropped: nothing is evicted
+    assert [e["ensemble"] for e in pool.stored()] == ["A", "B"]
+    pool.add("D", 2)
+    assert pool.settle(True) == 0  # A, the oldest
+    assert [e["ensemble"] for e in pool.entries] == ["B", "D"]
+    assert pool.pending is None
+
+
+def test_pool_unknown_rule():
+    with pytest.raises(ValueError):
+        ConceptPool(5, "sometimes")
+
+
 # --- bagging ------------------------------------------------------------------
 class _CountingTree:
     def __init__(self):
@@ -336,7 +358,7 @@ def test_detection_from_before_reassigns_and_pools_a_copy():
     assert ddd.old_low is nl and ddd.old_high is nh
     assert ddd.new_low not in (nl, nh) and ddd.new_high not in (nl, nh)
     assert len(ddd.pool) == 1
-    stored = ddd.pool.entries[0]["ensemble"]
+    stored = ddd.pool.stored()[0]["ensemble"]
     assert stored.copied_from is nl and stored is not nl
     assert ddd.acc_ref == 1.0  # main window was all correct
     assert signal.resets == 1  # choice (a)
@@ -429,7 +451,7 @@ def test_exit_old_high_wins_and_resets_signal():
 
 
 def test_exit_recalled_wins_and_updates_its_pool_entry():
-    ddd, _, signal, events = make_ddd()
+    ddd, _, signal, events = make_ddd(pool_rule="always")
     prepare_exit(ddd, {"nl": (100, 50), "ol": (100, 50), "oh": (100, 50)})
     pid = ddd.pool.ids()[0]
     rc = FakeEnsemble()
@@ -442,6 +464,42 @@ def test_exit_recalled_wins_and_updates_its_pool_entry():
     assert len(ddd.pool) == 1  # replaced, not duplicated
     assert events[-2]["type"] == "pool_replace"
     assert signal.resets == 2
+
+
+@pytest.mark.parametrize("winner, kept", [
+    ("nl", True), ("oh", True), ("ol", False),
+    ("rc_older", True), ("rc_pending", False)])
+def test_confirmed_rule_keeps_the_frozen_model_unless_the_old_one_wins(
+        winner, kept):
+    ddd, *_ = make_ddd(pool_rule="confirmed")
+    ddd.pool.entries.append({"id": 99, "ensemble": FakeEnsemble(),
+                             "created_step": 0, "updated_step": 0})
+    accs = {v: (100, 50) for v in ("nl", "ol", "oh")}
+    if not winner.startswith("rc"):
+        accs[winner] = (100, 95)
+    prepare_exit(ddd, accs)
+    frozen = ddd.pool.pending["id"]
+    assert ddd.pool.ids() == [99, frozen]  # scored like any entry
+    if winner.startswith("rc"):
+        ddd.recalled = FakeEnsemble()
+        ddd.recalled_pool_id = 99 if winner == "rc_older" else frozen
+        set_acc(ddd, "rc", 100, 95)
+    if winner == "ol":
+        ddd.steps_since_drift = int(ddd.cap.get("slow"))
+    assert ddd._check_exit(10) is not None
+    assert ddd.episodes[-1]["winner"] == winner[:2]
+    assert ddd.episodes[-1]["pool_kept"] is kept
+    assert ddd.pool.pending is None
+    assert ddd.pool.ids() == ([99, frozen] if kept else [99])
+
+
+def test_confirmed_rule_keeps_waiting_through_an_interruption():
+    ddd, *_ = make_ddd(pool_rule="confirmed")
+    enter_after(ddd, t=0)
+    frozen = ddd.pool.pending
+    ddd._on_detection(1)  # a second alarm during after-mode
+    assert ddd.pool.pending is frozen and ddd.pool.entries == []
+    assert frozen["id"] in ddd.pool_trackers
 
 
 def test_old_low_wins_only_on_forced_exit():
@@ -469,7 +527,7 @@ def test_no_forced_exit_in_plain_ddd():
 
 # --- pool scoring and recall -----------------------------------------------
 def test_recall_picks_best_scorer_ties_most_recent():
-    ddd, factory, _, events = make_ddd(min_steps=3)
+    ddd, factory, _, events = make_ddd(min_steps=3, pool_rule="always")
     # three pool entries predicting 1, 0, 0 (y = 0 throughout)
     for pred in (1, 0, 0):
         ddd.pool.add(FakeEnsemble(pred), 0)
@@ -487,7 +545,7 @@ def test_recall_picks_best_scorer_ties_most_recent():
 
 
 def test_recall_trains_a_copy_and_wins():
-    ddd, *_ = make_ddd(min_steps=3)
+    ddd, *_ = make_ddd(min_steps=3, pool_rule="always")
     ddd.pool.add(FakeEnsemble(0), 0)  # the only correct entry
     good = ddd.pool.entries[0]
     good_ens = good["ensemble"]
@@ -512,7 +570,7 @@ def test_recall_trains_a_copy_and_wins():
 # --- prequential order --------------------------------------------------------
 def test_all_predictions_before_any_learning():
     log = []
-    ddd, *_ = make_ddd(log=log)
+    ddd, *_ = make_ddd(log=log, pool_rule="always")
     ddd.pool.add(FakeEnsemble(0, log), 0)
     for t in range(8):
         if t == 2:

@@ -212,30 +212,58 @@ class AdaptiveCap:
 # ensemble that wins its episode overwrites its own entry, keeping the
 # entry's place in the eviction order (replace() is False if the entry was
 # evicted meanwhile).
+# rule "always": add() puts the ensemble in the pool. rule "confirmed":
+# add() only holds it aside as pending, evicting nothing, and settle() then
+# puts it in the pool (returning the evicted id) or drops it. The pending
+# ensemble takes one of the max_size places, so both rules store at most
+# max_size ensembles. stored() lists the entries and the pending one, which
+# is scored and recalled like any entry.
 # ===========================================================================
+POOL_RULES = ("always", "confirmed")
+
+
 class ConceptPool:
-    def __init__(self, max_size: int):
+    def __init__(self, max_size: int, rule: str = "always"):
+        if rule not in POOL_RULES:
+            raise ValueError(f"unknown pool rule: {rule!r}")
         self.max_size = max_size
+        self.rule = rule
         self.entries: list[dict] = []
+        self.pending: dict | None = None
         self._next_id = 0
 
     def __len__(self) -> int:
-        return len(self.entries)
+        return len(self.stored())
+
+    def stored(self) -> list[dict]:
+        return self.entries + ([] if self.pending is None
+                               else [self.pending])
 
     def add(self, ensemble, step: int) -> tuple[int | None, int | None]:
         if self.max_size <= 0:
             return None, None
-        evicted = None
-        if len(self.entries) >= self.max_size:
-            evicted = self.entries.pop(0)["id"]
-        entry_id = self._next_id
+        entry = {"id": self._next_id, "ensemble": ensemble,
+                 "created_step": step, "updated_step": step}
         self._next_id += 1
-        self.entries.append({"id": entry_id, "ensemble": ensemble,
-                             "created_step": step, "updated_step": step})
-        return entry_id, evicted
+        if self.rule == "confirmed":
+            self.pending = entry
+            return entry["id"], None
+        return entry["id"], self._append(entry, self.max_size)
+
+    def settle(self, keep: bool) -> int | None:
+        entry, self.pending = self.pending, None
+        if entry is None or not keep:
+            return None
+        return self._append(entry, self.max_size - 1)
+
+    def _append(self, entry: dict, places: int) -> int | None:
+        self.entries.append(entry)
+        if len(self.entries) > places:
+            return self.entries.pop(0)["id"]
+        return None
 
     def get(self, entry_id: int) -> dict | None:
-        for e in self.entries:
+        for e in self.stored():
             if e["id"] == entry_id:
                 return e
         return None
@@ -249,7 +277,7 @@ class ConceptPool:
         return True
 
     def ids(self) -> list[int]:
-        return [e["id"] for e in self.entries]
+        return [e["id"] for e in self.stored()]
 
 
 # ===========================================================================
@@ -267,6 +295,8 @@ class ConceptPool:
 #      frozen copy, only from before-mode), the ensembles are reassigned as
 #      in the paper's Algorithm 2, and an after-drift episode starts. An
 #      alarm during after-mode interrupts the open episode and keeps acc_ref.
+#      With pool_rule "confirmed" the frozen copy waits outside the pool
+#      until the exit (step 5).
 #   4. At min_steps after the detection the drift is classified: "fast" if
 #      old-low's accuracy dropped from acc_ref by more than tau, else "slow"
 #      (also "slow" without an acc_ref). At the same step the pool entry
@@ -277,7 +307,9 @@ class ConceptPool:
 #      stds (acc - std > acc + std), or, forced, at the kind's cap: the most
 #      accurate voter wins (ties: VOTERS order; old-low can only win here,
 #      likely after a false alarm). The winner becomes new-low; a recalled
-#      winner also overwrites its pool entry.
+#      winner also overwrites its pool entry. A frozen copy that waits for
+#      the exit is dropped if old-low or the copy itself won (the old
+#      concept goes on: probably a false alarm), else it enters the pool.
 #   6. Learning: new-low with lambda_low and new-high with lambda_high;
 #      after a drift old-low, old-high (now low diversity) and the recalled
 #      model with lambda_low.
@@ -320,7 +352,7 @@ class ExtendedDDD:
         self.kind: str | None = None
         self.drop: float | None = None
 
-        self.pool = ConceptPool(cfg["pool_size"])
+        self.pool = ConceptPool(cfg["pool_size"], cfg["pool_rule"])
         self.cap = AdaptiveCap(cfg)
 
         self.episode: dict | None = None
@@ -380,7 +412,7 @@ class ExtendedDDD:
                    and self.steps_since_drift < self.cfg["min_steps"]
                    and self.pool_trackers)
         pool_preds = ({e["id"]: e["ensemble"].predict(inst)
-                       for e in self.pool.entries
+                       for e in self.pool.stored()
                        if e["id"] in self.pool_trackers}
                       if scoring else {})
 
@@ -485,7 +517,7 @@ class ExtendedDDD:
         self.episode["drop"] = self.drop
 
     def _recall(self, t: int) -> None:
-        candidates = [e for e in self.pool.entries
+        candidates = [e for e in self.pool.stored()
                       if e["id"] in self.pool_trackers]
         if not candidates:
             return
@@ -542,6 +574,12 @@ class ExtendedDDD:
                                  self.recalled.frozen_copy(), t):
                 self._emit({"type": "pool_replace", "t": t,
                             "id": self.recalled_pool_id})
+        if self.pool.pending is not None:
+            keep = not (winner == "ol" or (
+                winner == "rc"
+                and self.recalled_pool_id == self.pool.pending["id"]))
+            self.episode["pool_kept"] = keep
+            self.episode["pool_evicted_id"] = self.pool.settle(keep)
         if winner != "nl":
             self.detector.reset()
         self.new_low = main

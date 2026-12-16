@@ -167,6 +167,78 @@ def test_ddd_stats_writes_statistics(fake_runs):
     assert base.empty and not (out / "baseline.csv").exists()  # no HT runs
 
 
+# --- the pool comparison ------------------------------------------------------------
+POOL_GT = [
+    {"start": 2000, "end": 2000, "type": "ABRUPT", "function_after": 2,
+     "recurring": False},
+    {"start": 6000, "end": 7000, "type": "GRADUAL", "function_after": 1,
+     "recurring": True}]
+POOL_EP = ["t_detect", "label", "drift_idx", "exit_type", "winner",
+           "pool_add_id", "pool_kept", "in_pool", "recalled_tag"]
+
+
+def _write_pool_run(root, version, seed, wrong, episodes):
+    """wrong: errors right after the end of (new, returning) drift."""
+    d = root / version / f"SEA,RECURRING,{seed},{BEST}"
+    d.mkdir(parents=True)
+    c = np.ones(LEN, dtype=np.int8)
+    for g, n in zip(POOL_GT, wrong):
+        c[g["end"]:g["end"] + n] = 0
+    np.save(d / "correct.npy", c)
+    pd.DataFrame(episodes, columns=POOL_EP).to_csv(d / "episodes.csv",
+                                                   index=False)
+    (d / "meta.json").write_text(json.dumps({
+        "generator": "SEA", "mode": "RECURRING", "seed": seed,
+        "method": BEST, "ground_truth": POOL_GT,
+        "config": {"DDD": {**config.DDD, **config.POOL_VERSIONS[version]}},
+        "summary": {"acc": 0.9}}))
+
+
+def test_pool_stats(tmp_path):
+    new = [2010, "TP", 0, "natural_new_low", "nl", 0, True, False, 1]
+    back = [
+        [6100, "TP", 1, "interrupted", None, 1, None, True, 1],
+        [6400, "duplicate", 1, "natural_recalled", "rc", None, False, None,
+         1]]
+    for seed in (211, 212):
+        _write_pool_run(tmp_path, "no_pool", seed, (200, 400), [])
+        _write_pool_run(tmp_path, "keep_all", seed, (200, 300),
+                        [new, *back])
+        _write_pool_run(tmp_path, "keep_confirmed", seed, (200, 100),
+                        [new, *back])
+    versions, tests = stats.pool_stats(tmp_path, tmp_path / "out")
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {
+        "drifts.csv", "versions.csv", "significance.csv"}
+
+    v = versions.set_index(["version", "concept"])
+    assert v.loc[("no_pool", "returning"), "acc_after"] == pytest.approx(0.6)
+    assert v.loc[("keep_confirmed", "returning"),
+                 "acc_after"] == pytest.approx(0.9)
+    assert v.loc[("keep_all", "new"), "acc_after"] == pytest.approx(0.8)
+    assert v.loc[("no_pool", "returning"), "detected"] == 0
+    # the win comes after an interruption, still the same after-drift mode
+    r = v.loc[("keep_all", "returning")]
+    assert (r["in_pool_pct"], r["recalled_pct"], r["won_pct"]) == (100,) * 3
+    n = v.loc[("keep_all", "new")]
+    assert (n["in_pool_pct"], n["recalled_pct"], n["won_pct"]) == (0,) * 3
+    # always: every frozen model; confirmed: only the kept ones
+    assert r["models_kept"] == 2
+    assert v.loc[("keep_confirmed", "new"), "models_kept"] == 1
+
+    t = tests.set_index(["comparison", "concept"])
+    assert t.loc[("keep_all_vs_no_pool", "returning"),
+                 "mean_diff"] == pytest.approx(0.1)
+    assert t.loc[("keep_confirmed_vs_keep_all", "returning"), "better"] == 2
+    assert t.loc[("keep_all_vs_no_pool", "new"), "mean_diff"] == 0
+    assert np.isnan(t.loc[("keep_all_vs_no_pool", "new"), "p_value"])
+    assert t.loc[("keep_confirmed_vs_no_pool", "returning - new"),
+                 "mean_diff"] == pytest.approx(0.3)
+
+
+def test_pool_stats_without_runs(tmp_path):
+    assert stats.pool_stats(tmp_path / "none", tmp_path / "out") is None
+
+
 # --- the single-tree baseline -------------------------------------------------------
 def _m(gen, mode, seed, acc):
     return (None, {"generator": gen, "mode": mode, "seed": seed,

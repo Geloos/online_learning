@@ -17,9 +17,11 @@ Steps, in the order of a full run:
   ensemble_experiment (experiment 2)
     ddd        extended DDD on the synthetic streams, plus the single-tree
                baseline (ht_baseline)
+    pool       compare DDD without a concept pool, with it, and with the
+               "confirmed" pool rule, on RECURRING streams
     real       DDD on the 11 real datasets in data/ (4 from OpenML, 7 from
                the USP Data Stream Repository)
-    ddd-stats  statistics of the synthetic and the real runs ->
+    ddd-stats  statistics of the synthetic, the pool and the real runs ->
                statistics/ensemble_experiment/
 
 A full run starts each step as its own process and stops at the first
@@ -79,6 +81,12 @@ def step_ddd(args) -> None:
                  args.methods)
 
 
+def step_pool(args) -> None:
+    from ensemble_experiment import pipeline
+
+    pipeline.pool(args.workers)
+
+
 def step_real(args) -> None:
     from ensemble_experiment import pipeline
 
@@ -107,10 +115,12 @@ STEPS = {
     "stats": (step_stats, "drift_experiment", "statistics of experiment 1"),
     "ddd": (step_ddd, "ensemble_experiment",
             "run extended DDD on the synthetic streams"),
+    "pool": (step_pool, "ensemble_experiment",
+             "compare the concept pool's versions on RECURRING streams"),
     "real": (step_real, "ensemble_experiment",
              "run extended DDD on the real datasets"),
     "ddd-stats": (step_ddd_stats, "ensemble_experiment",
-                  "statistics of the synthetic and the real DDD runs"),
+                  "statistics of the synthetic, pool and real DDD runs"),
 }
 
 

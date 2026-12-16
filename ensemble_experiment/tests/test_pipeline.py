@@ -114,6 +114,18 @@ def test_run_specs_grid_and_seed_disjointness():
     assert "RECURRING" in config.MODES  # DDD keeps RECURRING
 
 
+def test_pool_specs_same_new_streams_for_every_version():
+    from ensemble_experiment.pipeline import pool_specs
+
+    tasks = pool_specs()
+    assert len(tasks) == len(set(tasks)) == 90
+    by_version = {v: {s for w, s in tasks if w == v}
+                  for v in config.POOL_VERSIONS}
+    assert len({frozenset(s) for s in by_version.values()}) == 1
+    assert {s[1] for _, s in tasks} == {"RECURRING"}
+    assert not {s[2] for _, s in tasks} & set(config.SEEDS)
+
+
 def test_matching_windows_do_not_overlap_on_experiment_streams():
     from drift_experiment.stats import match_alarms
 
@@ -188,6 +200,28 @@ def test_smoke_run_writes_all_files(tmp_path, monkeypatch):
                                   "gradual_width": 200},
                  out_root=tmp_path, min_training_size=300)
     assert (out / "meta.json").stat().st_mtime == mtime
+
+
+@pytest.mark.parametrize("version", list(config.POOL_VERSIONS))
+@pytest.mark.jvm
+def test_pool_versions_run(tmp_path, monkeypatch, version):
+    import pandas as pd
+
+    from ensemble_experiment import pipeline
+
+    monkeypatch.setattr(pipeline, "load_selected_params", _params)
+    cfg = {**config.DDD, **config.POOL_VERSIONS[version]}
+    out = tmp_path / pipeline.run_one(
+        ("Sine", "RECURRING", 211, "ens_cluster_sens"),
+        overrides={"n_drifts": 4, "drift_every_n": 1500,
+                   "gradual_width": 200},
+        out_root=tmp_path, min_training_size=300, ddd_cfg=cfg)
+    assert json.loads((out / "meta.json").read_text())["config"]["DDD"] == cfg
+    ep = pd.read_csv(out / "episodes.csv")
+    assert len(ep)
+    assert ep["pool_add_id"].notna().any() == (version != "no_pool")
+    assert ep["recalled_pool_id"].notna().any() == (version != "no_pool")
+    assert ep["pool_kept"].notna().any() == (version == "keep_confirmed")
 
 
 def test_run_specs_default_is_roster_plus_baseline(monkeypatch):

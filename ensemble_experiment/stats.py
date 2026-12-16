@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import warnings
 from pathlib import Path
 
@@ -390,10 +391,137 @@ def real_stats(root=None, out_dir=None):
 
 
 # ===========================================================================
-# ddd-stats: the statistics of the synthetic runs, then of the real-data
-# runs. Either part is skipped if it has no finished runs yet.
+# Pool comparison (pool_stats): the versions of step `pool`, read from the
+# run folders under POOL_RUNS_DIR only, written to STATISTICS_DIR/pool/:
+#   drifts.csv        one row per version x run x real drift
+#   versions.csv      per version x concept ("returning" = the drift leads to
+#                     a concept seen before, "new" = it doesn't)
+#   significance.csv  per pair of POOL_STATS["comparisons"] x concept, the
+#                     difference in acc_after and its Wilcoxon test
+# acc_after is the accuracy over the first POOL_STATS["after"] instances
+# after the drift's end. Every drift counts, detected or not, and the window
+# does not depend on the alarms, so the versions are compared on the same
+# instances. It is first averaged per stream (the drifts of one stream are
+# not independent); the tests pair the streams. "returning - new" tests
+# whether the gain on returning concepts is bigger than on new ones.
+# The other columns explain the result, over the detected drifts:
+#   in_pool   a model of the drift's new concept was stored at the detection
+#   recalled  that concept's model was the one recalled at the detection
+#   won       it also won the after-drift mode the detection led to (through
+#             interruptions, until the exit)
+# models_kept is the number of frozen models that entered the pool per run.
+# ===========================================================================
+CONCEPTS = ("returning", "new")
+
+
+def pool_drift_table(version: str, runs_dir, after: int) -> pd.DataFrame:
+    _, metas = load_runs(runs_dir, config.STATS["method"])
+    rows = []
+    for d, m in metas:
+        c = np.load(d / "correct.npy").astype(float)
+        ep = pd.read_csv(d / "episodes.csv")
+        kept = (ep["pool_kept"].eq(True).sum()
+                if m["config"]["DDD"]["pool_rule"] == "confirmed"
+                else ep["pool_add_id"].notna().sum())
+        truth = sorted(m["ground_truth"], key=lambda g: g["start"])
+        for k, g in enumerate(truth):
+            row = {"version": version, **{key: m[key] for key in KEYS},
+                   "drift": k, "type": g["type"],
+                   "concept": "returning" if g["recurring"] else "new",
+                   "acc_after": float(c[g["end"]:g["end"] + after].mean()),
+                   "acc_run": m["summary"]["acc"], "models_kept": int(kept)}
+            hit = ep.index[(ep["label"] == "TP") & (ep["drift_idx"] == k)]
+            row["detected"] = len(hit) > 0
+            if len(hit):
+                phase = ep.loc[hit[0]:]
+                last = phase[phase["exit_type"] != "interrupted"]
+                first, target = phase.iloc[0], g["function_after"]
+                row["in_pool"] = bool(first["in_pool"])
+                row["recalled"] = bool(first["recalled_tag"] == target)
+                row["won"] = bool(len(last)
+                                  and last.iloc[0]["winner"] == "rc"
+                                  and last.iloc[0]["recalled_tag"] == target)
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def pool_version_table(drifts: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for version in config.POOL_VERSIONS:
+        for concept in CONCEPTS:
+            x = drifts[(drifts["version"] == version)
+                       & (drifts["concept"] == concept)]
+            if x.empty:
+                continue
+            det = x[x["detected"]]
+            runs = x.groupby(["generator", "seed"])
+            rows.append({
+                "version": version, "concept": concept, "runs": len(runs),
+                "drifts": len(x), "detected": len(det),
+                "acc_after": runs["acc_after"].mean().mean(),
+                "acc_run": runs["acc_run"].first().mean(),
+                "models_kept": runs["models_kept"].first().mean(),
+                **{f"{f}_pct": 100 * det[f].astype(float).mean()
+                   for f in ("in_pool", "recalled", "won")},
+            })
+    return pd.DataFrame(rows)
+
+
+def pool_significance(drifts: pd.DataFrame) -> pd.DataFrame:
+    from scipy.stats import wilcoxon
+
+    acc = drifts.pivot_table(index=["generator", "seed"],
+                             columns=["version", "concept"],
+                             values="acc_after")
+    rows = []
+    for a, b in config.POOL_STATS["comparisons"]:
+        if not {a, b} <= set(drifts["version"]):
+            continue
+        diff = {c: (acc[a][c] - acc[b][c]).dropna() for c in CONCEPTS}
+        diff["returning - new"] = (diff["returning"] - diff["new"]).dropna()
+        for concept, x in diff.items():
+            p = (wilcoxon(x).pvalue if len(x) and (x != 0).any()
+                 else math.nan)
+            rows.append({"comparison": f"{a}_vs_{b}", "concept": concept,
+                         "runs": len(x), "mean_diff": x.mean(),
+                         "median_diff": x.median(),
+                         "better": int((x > 0).sum()),
+                         "worse": int((x < 0).sum()), "p_value": p})
+    return pd.DataFrame(rows)
+
+
+def pool_stats(root=None, out_dir=None):
+    root = config.POOL_RUNS_DIR if root is None else Path(root)
+    out_dir = (config.STATISTICS_DIR / "pool" if out_dir is None
+               else Path(out_dir))
+    tables = [pool_drift_table(v, root / v, config.POOL_STATS["after"])
+              for v in config.POOL_VERSIONS]
+    drifts = pd.concat([t for t in tables if not t.empty] or tables)
+    if drifts.empty:
+        print("No finished pool runs found.")
+        return None
+    out_dir.mkdir(parents=True, exist_ok=True)
+    versions, tests = pool_version_table(drifts), pool_significance(drifts)
+    drifts.to_csv(out_dir / "drifts.csv", index=False)
+    versions.to_csv(out_dir / "versions.csv", index=False)
+    tests.to_csv(out_dir / "significance.csv", index=False)
+    print(f"Pool versions: accuracy over the {config.POOL_STATS['after']} "
+          f"instances after each drift")
+    print(versions.to_string(index=False, float_format="{:.3f}".format))
+    print()
+    print(tests.to_string(index=False, float_format="{:.4f}".format))
+    print(f"\nStatistics written to {out_dir}")
+    return versions, tests
+
+
+# ===========================================================================
+# ddd-stats: the statistics of the synthetic runs, then of the pool
+# comparison, then of the real-data runs. A part is skipped if it has no
+# finished runs yet.
 # ===========================================================================
 def stats() -> None:
     ddd_stats()
+    print()
+    pool_stats()
     print()
     real_stats()

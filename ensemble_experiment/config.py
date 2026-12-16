@@ -6,6 +6,8 @@ from drift_experiment import config as base
 #   - RESULTS_DIR: everything the steps produce, except the statistics.
 #   - RUNS_DIR: one folder per synthetic run (step `ddd`).
 #   - REAL_RUNS_DIR: one folder per real-data run (step `real`).
+#   - POOL_RUNS_DIR: one folder per version of the pool comparison, with one
+#     folder per run in it (step `pool`).
 #   - STATISTICS_DIR: the tables and plots of step `ddd-stats`.
 #   - REAL_STATS_DIR: the statistics of the real-data runs (`ddd-stats`).
 #   - DATA_DIR: the real datasets' ARFF files (committed in data/).
@@ -13,6 +15,7 @@ from drift_experiment import config as base
 RESULTS_DIR = base.PROJECT_ROOT / "results" / "results_ensemble"
 RUNS_DIR = RESULTS_DIR / "runs"
 REAL_RUNS_DIR = RESULTS_DIR / "real"
+POOL_RUNS_DIR = RESULTS_DIR / "pool"
 STATISTICS_DIR = base.PROJECT_ROOT / "statistics" / "ensemble_experiment"
 REAL_STATS_DIR = STATISTICS_DIR / "real"
 DATA_DIR = base.PROJECT_ROOT / "data"
@@ -36,7 +39,13 @@ DATA_DIR = base.PROJECT_ROOT / "data"
 #     the 90th percentile of its last cap_history = 10 natural exit times,
 #     kept within [cap_floor, cap_ceil] = [100, 2000]. A forced exit
 #     multiplies it by cap_growth = 1.25 (at most cap_ceil).
-#   - pool_size = 5: at most 5 frozen ensembles in the concept pool.
+#   - pool_size = 5: at most 5 frozen ensembles in the concept pool (0 = no
+#     pool).
+#   - pool_rule: when the model frozen at an alarm enters the pool.
+#     "always": at the alarm. "confirmed": when the after-drift mode ends,
+#     and only if neither old-low nor the frozen model itself won it (if one
+#     of them did, the alarm was probably false and the frozen model is
+#     dropped). Until then it is held aside, in one of the pool_size places.
 #   - forced_exit: False turns the cap off (plain DDD exits only).
 # ---------------------------------------------------------------------------
 DDD = {
@@ -57,6 +66,7 @@ DDD = {
     "cap_history": 10,
     "cap_min_history": 3,
     "pool_size": 5,
+    "pool_rule": "confirmed",
     "forced_exit": True,
 }
 
@@ -127,6 +137,32 @@ STATS = {
     "acc_block": 200,
     "pre": 1000,
     "post": 5000,
+}
+
+# ---------------------------------------------------------------------------
+# Pool comparison (step `pool`): does freezing models pay off when a concept
+# comes back? STATS["method"] runs on RECURRING streams of its own seeds,
+# 3 generators x 10 seeds = 30 streams, once per version of the pool.
+#   - POOL_SEEDS 211-220: not SEEDS, because the "confirmed" rule was chosen
+#     by looking at the runs of SEEDS.
+#   - POOL_VERSIONS: what each version changes in DDD.
+#   - POOL_STATS["after"]: the accuracy is compared over the first 1,000
+#     instances after each drift's end, separately for drifts to a concept
+#     seen before and to a new one.
+#   - POOL_STATS["comparisons"]: the pairs of versions that are tested.
+# ---------------------------------------------------------------------------
+POOL_SEEDS = list(range(211, 221))
+assert not set(POOL_SEEDS) & set(SEEDS + base.TUNING_SEEDS
+                                 + base.TEST_SEEDS), "pool seeds overlap"
+POOL_VERSIONS = {
+    "no_pool": {"pool_size": 0},
+    "keep_all": {"pool_size": 5, "pool_rule": "always"},
+    "keep_confirmed": {"pool_size": 5, "pool_rule": "confirmed"},
+}
+POOL_STATS = {
+    "after": 1000,
+    "comparisons": [("keep_all", "no_pool"), ("keep_confirmed", "no_pool"),
+                    ("keep_confirmed", "keep_all")],
 }
 
 # ---------------------------------------------------------------------------
